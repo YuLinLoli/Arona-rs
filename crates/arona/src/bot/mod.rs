@@ -941,28 +941,30 @@ mod tests {
             .send_temp(OutgoingMessage::text("单聊你"))
             .await;
 
-        let sent = recorder.0.lock().unwrap();
-        assert_eq!(
-            sent.len(),
-            5,
-            "五次出站都该记在同一份台账上，一次都没漏给别的实例"
-        );
-        assert_eq!(
-            **sent,
-            vec![
-                (MessageTarget::Group(20001), "早".to_string()),
-                (MessageTarget::Private(100), "在吗".to_string()),
-                (MessageTarget::Private(100), "私聊你一下".to_string()),
-                (MessageTarget::Private(100), "直发".to_string()),
-                (
-                    MessageTarget::Temp {
-                        group_id: 20001,
-                        user_id: 100
-                    },
-                    "单聊你".to_string()
-                ),
-            ]
-        );
+        {
+            let sent = recorder.0.lock().unwrap();
+            assert_eq!(
+                sent.len(),
+                5,
+                "五次出站都该记在同一份台账上，一次都没漏给别的实例"
+            );
+            assert_eq!(
+                *sent,
+                vec![
+                    (MessageTarget::Group(20001), "早".to_string()),
+                    (MessageTarget::Private(100), "在吗".to_string()),
+                    (MessageTarget::Private(100), "私聊你一下".to_string()),
+                    (MessageTarget::Private(100), "直发".to_string()),
+                    (
+                        MessageTarget::Temp {
+                            group_id: 20001,
+                            user_id: 100
+                        },
+                        "单聊你".to_string()
+                    ),
+                ]
+            );
+        }
         // 另一套没装配过的实例照原行为给空回执，不会借用这一家的发送器
         let idle = Bot::of(&Framework::new());
         assert_eq!(idle.group(20001).send_text("早").await.message_id, None);

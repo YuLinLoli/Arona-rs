@@ -148,9 +148,19 @@ impl ConfigStore {
             let file = guard
                 .get_mut(plugin)
                 .ok_or_else(|| format!("插件 {plugin} 的配置文件尚未加载"))?;
-            file.sections.insert(key.to_string(), value);
+            let previous = file.sections.insert(key.to_string(), value);
+            if let Err(err) = self.write_file(plugin, file) {
+                match previous {
+                    Some(previous) => {
+                        file.sections.insert(key.to_string(), previous);
+                    }
+                    None => {
+                        file.sections.remove(key);
+                    }
+                }
+                return Err(err);
+            }
         }
-        self.persist(plugin)?;
         self.plugins.notify_config_reloaded(Some(plugin));
         Ok(())
     }
@@ -175,9 +185,6 @@ impl ConfigStore {
         for (plugin, path, last) in snapshot {
             let current = modified(&path);
             if current.is_some() && current != last {
-                if let Some(file) = self.files.write().unwrap().get_mut(&plugin) {
-                    file.last_modified = current;
-                }
                 self.reload(&plugin);
             }
         }
@@ -241,15 +248,6 @@ impl ConfigStore {
             .map_err(|err| format!("写入 {} 失败: {err}", file.path.display()))?;
         file.last_modified = modified(&file.path);
         Ok(())
-    }
-
-    /// 写盘（set_section 之后的路径）
-    fn persist(&self, plugin: &str) -> Result<(), String> {
-        let mut guard = self.files.write().unwrap();
-        let file = guard
-            .get_mut(plugin)
-            .ok_or_else(|| format!("插件 {plugin} 的配置文件尚未加载"))?;
-        self.write_file(plugin, file)
     }
 
     /// 待接管的旧写法（键 -> 归属插件），测试与诊断用
@@ -457,6 +455,11 @@ pub fn set_plugin_section(plugin: &str, key: &str, value: Value) -> Result<(), S
 /// 某个插件配置文件里已经加载的全部大区（GUI 的「配置」那一块用）
 pub fn plugin_sections(plugin: &str) -> Option<BTreeMap<String, Value>> {
     store().sections_of(plugin)
+}
+
+/// 文件监听器已加载的修改时间；GUI 每帧只查内存。
+pub fn loaded_modified(plugin: &str) -> Option<SystemTime> {
+    store().files.read().unwrap().get(plugin)?.last_modified
 }
 
 /// 按 (插件, 区) 读原样值。`section_value` 是插件自己那套（按区名全局找），

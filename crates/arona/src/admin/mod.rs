@@ -834,7 +834,6 @@ mod tests {
 
         // 这里建的 app 会按自己那份 config 覆写进程默认实例的图片直传开关，
         // 与 admin 那个"写完立即生效"的用例必须错开
-        let _serial = crate::runtime::config::process_state_lock();
         crate::runtime::config::set_bot_id(10000);
         let base = 30000 + (std::process::id() % 1000) as u16 * 2;
         let registry = Arc::new(ConnectionRegistry::new());
@@ -857,18 +856,24 @@ mod tests {
             conn.port = base;
             conn.path = "/onebot/v11".into();
         }
-        let app = Arc::new(OneBotApplication::new(
-            config.clone(),
-            business,
-            registry.clone(),
-        ));
+        let app = {
+            let _serial = crate::runtime::config::process_state_lock();
+            Arc::new(OneBotApplication::new(
+                config.clone(),
+                business,
+                registry.clone(),
+            ))
+        };
         app.start();
         assert_eq!(registry.count(), 1, "启动后应注册一个连接");
         assert!(wait_port(base, true).await, "热重载前反向 ws 未监听 {base}");
 
         let mut reloaded = config.clone();
         reloaded.connections.get_mut("ws-reverse").unwrap().port = base + 1;
-        app.reload(reloaded);
+        {
+            let _serial = crate::runtime::config::process_state_lock();
+            app.reload(reloaded);
+        }
         assert!(wait_port(base + 1, true).await, "热重载后新端口未监听");
         assert!(wait_port(base, false).await, "热重载后旧端口未释放");
         assert_eq!(

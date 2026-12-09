@@ -73,7 +73,7 @@ fn collect_libraries(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn is_plugin_library(path: &Path) -> bool {
+pub(super) fn is_plugin_library(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
@@ -96,6 +96,36 @@ pub unsafe fn validate(path: &Path) -> Result<(), String> {
         unsafe { libloading::Library::new(path) }.map_err(|err| format!("无法加载模块: {err}"))?;
     // 不 mem::forget：体检完就 FreeLibrary，这里没有取实例，卸载是安全的
     unsafe { handshake(&library) }
+}
+
+// 现有 ABI 通过插件实例提供 meta()。在独立进程里取 ID，既不会在面板里留下
+// 候选库的句柄，也不会卸载构造函数可能已经交给后台线程的代码。
+pub(crate) const INSPECT_ARG: &str = "--arona-inspect-plugin";
+const ID_PREFIX: &str = "arona-plugin-id: ";
+
+pub(crate) fn report_id(path: &Path) {
+    // SAFETY: 这是安装者选中的本地插件，按正常加载顺序握手、接入宿主，再取元数据。
+    let result = unsafe { instantiate(path) }.map(|plugin| plugin.meta().id.to_owned());
+    println!("\n{ID_PREFIX}{}", serde_json::to_string(&result).unwrap());
+}
+
+pub(super) fn inspect_id(path: &Path) -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    let output = std::process::Command::new(exe)
+        .arg(INSPECT_ARG)
+        .arg(path)
+        .output()
+        .map_err(|err| format!("无法启动插件检查进程：{err}"))?;
+    if !output.status.success() {
+        return Err(format!("插件检查进程异常退出（{}）", output.status));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let result = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(ID_PREFIX))
+        .ok_or("插件检查进程没有返回插件 ID")?;
+    serde_json::from_str::<Result<String, String>>(result).map_err(|err| err.to_string())?
 }
 
 /// 删掉「升级插件」留下的 `.bak` 残留。
@@ -148,21 +178,23 @@ pub fn cleanup_stale(dir: &Path) {
     }
 }
 
-/// 递归收集目录下的 `*.bak`
+/// 只收集插件库的 `.bak`，跳过符号链接和用户的其他备份。
 fn collect_stale_bak(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
             collect_stale_bak(&path, out);
             continue;
         }
-        let is_bak = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(".bak"));
+        let is_bak = kind.is_file()
+            && path.extension().is_some_and(|ext| ext == "bak")
+            && is_plugin_library(&path.with_extension(""));
         if is_bak {
             out.push(path);
         }
@@ -445,7 +477,8 @@ mod stale_cleanup_tests {
         let root = std::env::temp_dir().join(format!("arona-collect-{}", std::process::id()));
         let sub = root.join("bluearchive");
         std::fs::create_dir_all(&sub).unwrap();
-        let bak = sub.join("plugin-0.4.12.dll.bak");
+        let bak = sub.join(format!("plugin-0.4.12.{}.bak", library_extension()));
+        std::fs::write(sub.join("settings.yml.bak"), b"keep").unwrap();
         std::fs::write(&bak, b"x").unwrap();
         std::fs::write(root.join("keep.dll"), b"x").unwrap();
         std::fs::write(root.join("notes.txt"), b"x").unwrap();

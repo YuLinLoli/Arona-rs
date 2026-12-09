@@ -30,17 +30,13 @@ mod tray;
 use assets::load_window_icon;
 pub use startup::run;
 
-/// 面板窗口标题。
-///
-/// **这不是随便一个字符串**：托盘线程靠 `FindWindowW` 按标题找窗口来唤回/退出，
-/// 标题改了而那边没改，托盘就会变成"点了完全没反应"（窗口还藏着，egui 的 update 也不跑，
-/// 没有任何报错）。所以两处都引用这一个常量，并有单测钉住。
+/// 管理面板的窗口标题。
 pub const WINDOW_TITLE: &str = "Arona 管理面板";
 
 /// 后台任务回传消息
 enum Msg {
     Groups(Result<Vec<admin::GroupInfo>, String>),
-    Members(i64, Result<Vec<admin::MemberInfo>, String>),
+    Members(i64, u64, Result<Vec<admin::MemberInfo>, String>),
     Note(Result<String, String>),
     /// 托盘上发生的动作。走消息通道而不是每帧轮询：窗口收进托盘后就**不再渲染**，
     /// `update` 也就不会再被调，那时只有托盘线程能把人叫回来。
@@ -115,7 +111,7 @@ fn status_chip(ui: &mut egui::Ui, mem: Option<u64>) {
 struct Toast {
     text: String,
     error: bool,
-    at: f64,
+    at: std::time::Instant,
 }
 
 /// 提示文案：配置写入成功时返回给用户看的文字
@@ -158,6 +154,7 @@ struct AronaGui {
     // 群成员
     members: Vec<admin::MemberInfo>,
     members_for: Option<i64>,
+    member_request: u64,
     members_error: Option<String>,
     loading_members: bool,
     member_filter: String,
@@ -166,6 +163,7 @@ struct AronaGui {
     plugins: Vec<admin::PluginInfo>,
     /// 左栏选中的插件 id：这一页改成与「群管理」同形的「列表 + 详情」，只是索引方向反过来
     selected_plugin: Option<String>,
+    plugin_fields: Option<plugin_config::CachedFields>,
     plugin_filter: String,
     /// 「启用群」里那个待添加的群号输入框（填进去写的是 config.groups，机器人没在的群也能先填）
     plugin_group_input: String,
@@ -209,9 +207,7 @@ struct AronaGui {
     confirm_remember: bool,
     /// 已经决定退出：从这一帧起不再拦截关闭请求
     quitting: bool,
-    /// 「升级插件」成功后的定时关窗：到点走 [`AronaGui::quit_app`] 放行关闭，
-    /// `gui::run` 收尾才会看到重启标记并拉起新进程。None = 没有排期中的重启。
-    restart_at: Option<std::time::Instant>,
+    panel: tray::Panel,
     /// 窗口是否收在托盘里（决定要不要释放界面缓存）
     hidden: bool,
     /// 托盘图标；建不起来就是 `None`，面板照常可用
@@ -224,6 +220,7 @@ impl AronaGui {
         tx: Sender<Msg>,
         rx: Receiver<Msg>,
         egui_ctx: egui::Context,
+        panel: tray::Panel,
     ) -> AronaGui {
         // 调试接口的开关与端口存在 config/debug.yml（不是 arona.yml：那个结构体跨插件边界，
         // 加字段要抬 ABI）。这里只是把磁盘上的值搬进输入框。
@@ -233,11 +230,11 @@ impl AronaGui {
         // 面板本身照常用——关窗时只能选退出。
         let tray = match load_window_icon() {
             Some(data) => {
-                let built = tray::Tray::new(data.rgba, data.width, data.height);
-                match &built {
+                let mut built = tray::Tray::new(data.rgba, data.width, data.height);
+                match &mut built {
                     // 事件用独立线程收：窗口收进托盘后不再渲染，`update` 也不再被调，
                     // 只有这个线程能把"用户点了图标"翻译成一次唤醒
-                    Some(tray) => tray.start_watching(tx.clone(), egui_ctx.clone()),
+                    Some(tray) => tray.start_watching(panel, tx.clone(), egui_ctx.clone()),
                     None => crate::runtime::log::warning(
                         "托盘图标创建失败（系统不允许或图标尺寸不对）：关闭窗口时只能选择退出",
                     ),
@@ -264,12 +261,14 @@ impl AronaGui {
             selected: None,
             members: Vec::new(),
             members_for: None,
+            member_request: 0,
             members_error: None,
             loading_members: false,
             member_filter: String::new(),
             only_blacklisted: false,
             plugins: Vec::new(),
             selected_plugin: None,
+            plugin_fields: None,
             plugin_filter: String::new(),
             plugin_group_input: String::new(),
             list_edit: None,
@@ -301,7 +300,7 @@ impl AronaGui {
             confirm_close: false,
             confirm_remember: false,
             quitting: false,
-            restart_at: None,
+            panel,
             hidden: false,
             tray,
         }
@@ -316,7 +315,7 @@ impl AronaGui {
         }
         // 已经决定退出：这一次放行，让 eframe 正常返回。
         // 托盘那条路不经过消息队列（窗口藏着时没人消费消息），所以还要看那个原子标志。
-        if self.quitting || tray::panel::quit_requested() {
+        if self.quitting || tray::quit_requested() || crate::plugin::upgrade::restart_requested() {
             self.quitting = true;
             return;
         }
@@ -337,7 +336,7 @@ impl AronaGui {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.hidden = true;
         self.confirm_close = false;
-        self.release_ui_memory();
+        self.release_ui_memory(ctx);
         crate::runtime::log::info(
             "管理面板已收进托盘：界面缓存（列表/日志/纹理）已释放，机器人与插件照常运行",
         );
@@ -381,7 +380,7 @@ impl AronaGui {
     /// 事件循环，窗口销毁后没法再建回来，所以这部分只能随进程常驻。能还的是数据：
     /// 日志行（GUI 这份副本最多能跟全局环形缓冲一样大，8 MB 量级）、群/成员/插件列表、
     /// 品牌图纹理。这也正是"弹出就加载"的实现方式：隐藏时清空，显示时 `started` 归零重拉。
-    fn release_ui_memory(&mut self) {
+    fn release_ui_memory(&mut self, ctx: &egui::Context) {
         self.icon = None;
         self.log_lines = Vec::new();
         self.log_lines.shrink_to_fit();
@@ -393,7 +392,7 @@ impl AronaGui {
         self.plugins.shrink_to_fit();
         self.onebot = None;
         self.selected = None;
-        self.selected_plugin = None;
+        self.select_plugin(ctx, None);
         self.members_for = None;
         self.groups_error = None;
         self.members_error = None;
@@ -480,7 +479,7 @@ impl AronaGui {
         self.toast = Some(Toast {
             text,
             error,
-            at: now_secs(),
+            at: std::time::Instant::now(),
         });
     }
 
@@ -489,12 +488,11 @@ impl AronaGui {
         if self.icon.is_some() {
             return;
         }
-        const PNG: &[u8] = include_bytes!("../../assets/arona.png");
-        let Ok(rgba) = image::load_from_memory(PNG).map(|image| image.to_rgba8()) else {
+        let Some(icon) = load_window_icon() else {
             return;
         };
-        let size = [rgba.width() as usize, rgba.height() as usize];
-        let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        let size = [icon.width as usize, icon.height as usize];
+        let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
         self.icon = Some(ctx.load_texture("arona-icon", image, egui::TextureOptions::LINEAR));
     }
 
@@ -547,7 +545,10 @@ impl AronaGui {
                         Err(err) => self.groups_error = Some(err),
                     }
                 }
-                Msg::Members(group_id, result) => {
+                Msg::Members(group_id, request, result) => {
+                    if self.selected != Some(group_id) || self.member_request != request {
+                        continue;
+                    }
                     self.loading_members = false;
                     match result {
                         Ok(members) => {
@@ -558,12 +559,7 @@ impl AronaGui {
                         Err(err) => self.members_error = Some(err),
                     }
                 }
-                Msg::Note(result) => {
-                    self.note(result);
-                    if self.tab == Tab::Connections {
-                        // 热重载后连接状态变化，无需重载配置
-                    }
-                }
+                Msg::Note(result) => self.note(result),
                 Msg::Tray(action) => match action {
                     tray::TrayAction::Open => self.show_window(ctx),
                     tray::TrayAction::Quit => self.quit_app(ctx),
@@ -571,12 +567,13 @@ impl AronaGui {
             }
         }
         if let Some(toast) = &self.toast {
-            if now_secs() - toast.at > 10.0 {
+            let remaining = std::time::Duration::from_secs(10).saturating_sub(toast.at.elapsed());
+            if remaining.is_zero() {
                 self.toast = None;
+            } else if !self.hidden && should_poll_memory(ctx.input(|i| i.viewport().minimized)) {
+                ctx.request_repaint_after(remaining);
             }
         }
-        // 需要重绘以刷新提示超时
-        ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
 
     // ==================== 顶部 ====================
@@ -649,7 +646,10 @@ impl AronaGui {
                 (Tab::Logs, "实时日志"),
                 (Tab::About, "关于"),
             ] {
-                if tab_button(ui, self.tab == tab, label) {
+                if tab_button(ui, self.tab == tab, label) && self.tab != tab {
+                    if self.tab == Tab::Plugins {
+                        self.finish_config_edit(ui.ctx());
+                    }
                     self.tab = tab;
                 }
                 ui.add_space(3.0);
@@ -658,25 +658,15 @@ impl AronaGui {
     }
 }
 
-fn now_secs() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
 impl eframe::App for AronaGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // 关窗请求优先处理：egui 只在那一帧置位，晚一步 `CancelClose` 就变成"点了没反应"
         self.handle_close(ctx);
-        // 「升级插件」排期中的自动重启：到点就走正常退出链，`gui::run` 收尾时拉起新进程
-        if let Some(at) = self.restart_at {
-            if std::time::Instant::now() >= at {
-                self.restart_at = None;
-                self.quit_app(ctx);
-            } else {
-                ctx.request_repaint_after(at - std::time::Instant::now());
-            }
+        self.drain(ctx);
+        if self.hidden
+            || (ctx.input(|i| i.viewport().minimized == Some(true)) && !self.confirm_close)
+        {
+            return;
         }
         // 外观：只在偏好变化时下发，避免每帧改 options 触发额外重绘
         if self.theme_applied != Some(self.theme) {
@@ -697,7 +687,6 @@ impl eframe::App for AronaGui {
             ctx.request_repaint_after(self.mem.next_in());
         }
         self.ensure_icon(ctx);
-        self.drain(ctx);
         if self.onebot.is_none() {
             self.load_onebot();
         }

@@ -151,11 +151,11 @@ fn has_hardware_opengl() -> bool {
 /// 一上来就走 CPU 软渲染等于白白丢掉显卡。
 /// 而 wgpu 在部分 Windows Server 上**会静默卡死**（一个适配器都枚举不到、不报错、
 /// 也没有日志，用户看到的就是「双击没反应」），所以每次尝试都挂看门狗，卡死就换后端，
-/// 见 [`spawn_attempt_watchdog`] / [`failover_for`]。
+/// 看门狗与后端切换逻辑见 [`super::startup`]。
 ///
 /// 可用 `--renderer=glow|wgpu|softgl`（或环境变量 `ARONA_RENDERER`）只试其中一族。
 ///
-/// `crash_fallback` 是崩溃看门狗的结论（[`guard_first_launch`]）：上一份进程被渲染后端
+/// `crash_fallback` 是崩溃看门狗的结论（`startup::guard_first_launch`）：上一份进程被渲染后端
 /// 直接干掉了，这次把 CPU 软件渲染提到最前面，别再在同一个坑里闪退。
 pub(super) fn renderer_candidates(args: &[String], crash_fallback: bool) -> Vec<RendererAttempt> {
     let requested =
@@ -238,7 +238,7 @@ fn wgpu_candidates(dxc_available: bool) -> Vec<RendererAttempt> {
 /// （实测有 RX 6700 XT 的机器注册表里同样没有 ICD 子键，但 wgpu 用 DX12 只要 1 秒就能
 /// 起来），一上来就用 CPU 软渲染等于白白丢掉显卡。
 /// 真正卡死的场景交给看门狗：wgpu 超过 6 秒还没出窗口就换到软件 OpenGL（见
-/// [`spawn_attempt_watchdog`]），既不影响有显卡的机器，也不会让服务器一直黑着。
+/// `startup::spawn_attempt_watchdog`），既不影响有显卡的机器，也不会让服务器一直黑着。
 fn auto_candidates(
     has_hardware_gl: bool,
     softgl_available: bool,

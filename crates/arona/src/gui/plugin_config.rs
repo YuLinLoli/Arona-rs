@@ -15,17 +15,50 @@ pub(super) struct ListEdit {
     draft: String,
 }
 
+pub(super) struct CachedFields {
+    modified: Option<std::time::SystemTime>,
+    fields: Vec<admin::Field>,
+}
+
 impl AronaGui {
+    /// 离开插件时旧控件不会再绘制，主动提交它尚未收到失焦事件的草稿。
+    pub(super) fn finish_config_edit(&mut self, ctx: &egui::Context) {
+        let (Some(plugin), Some(cache)) = (&self.selected_plugin, &self.plugin_fields) else {
+            return;
+        };
+        let pending = cache.fields.iter().find_map(|field| {
+            let id = scalar_id(plugin, &field.path).with("text");
+            let text = ctx.data_mut(|data| data.remove_temp::<String>(id))?;
+            let next = parse_scalar(&field.value, text)?;
+            (next != field.value).then_some((&field.path, next))
+        });
+        if let Some((path, value)) = pending {
+            let result = admin::set_plugin_field(plugin, path, value);
+            self.note(result);
+            self.plugin_fields = None;
+        }
+    }
+
     /// 插件自己的配置区。框架仍然不认识任何键名，只按值的类型给控件：
     /// 布尔=勾选框，数字与字符串=文本框（颜色串旁边多一块色板）。
     /// 键名像凭据的那一类根本到不了这里——`admin::plugin_fields` 就挡掉了。
     pub(super) fn plugin_config_card(&mut self, ui: &mut egui::Ui, dark: bool, plugin: &str) {
-        let fields = admin::plugin_fields(plugin);
-        let mut write: Option<(String, serde_yaml::Value)> = None;
-        // 编辑态先取出来，闭包里用局部变量改，闭包结束再放回去——
-        // `card_row` 的闭包已经借了 `&mut self`，直接在里面摸字段容易和别的借用打架
-        let mut list_edit = self.list_edit.take();
-        let mut list_inputs = std::mem::take(&mut self.list_inputs);
+        let modified = crate::config::plugin_config::loaded_modified(plugin);
+        if self
+            .plugin_fields
+            .as_ref()
+            .is_none_or(|cache| cache.modified != modified)
+        {
+            self.plugin_fields = Some(CachedFields {
+                modified,
+                fields: admin::plugin_fields(plugin),
+            });
+            self.list_edit = None;
+        }
+        let fields = &self.plugin_fields.as_ref().unwrap().fields;
+        let mut writes = Vec::new();
+        let list_edit = &mut self.list_edit;
+        let list_inputs = &mut self.list_inputs;
 
         card_row(ui, dark, |ui| {
             section_title(ui, "配置");
@@ -40,68 +73,65 @@ impl AronaGui {
             }
 
             for (index, field) in fields.iter().enumerate() {
-                if index > 0 {
-                    ui.add_space(10.0);
-                }
+                ui.push_id((plugin, &field.path), |ui| {
+                    if index > 0 {
+                        ui.add_space(10.0);
+                    }
 
-                // —— 第一行：键路径 + 类型提示（色板也挂这儿，不占输入框的位置）——
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(&field.path)
-                            .strong()
-                            .color(accent(dark)),
-                    );
-                    ui.add_space(6.0);
-                    ui.weak(field_kind_hint(&field.value));
-                    if let serde_yaml::Value::String(text) = &field.value {
-                        if let Some(color) = swatch_color(text) {
-                            let (rect, _) = ui
-                                .allocate_exact_size(egui::vec2(46.0, 14.0), egui::Sense::hover());
-                            ui.painter().rect_filled(rect, 3.0, color);
+                    // —— 第一行：键路径 + 类型提示（色板也挂这儿，不占输入框的位置）——
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(&field.path)
+                                .strong()
+                                .color(accent(dark)),
+                        );
+                        ui.add_space(6.0);
+                        ui.weak(field_kind_hint(&field.value));
+                        if let serde_yaml::Value::String(text) = &field.value {
+                            if let Some(color) = swatch_color(text) {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(46.0, 14.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(rect, 3.0, color);
+                            }
+                        }
+                    });
+
+                    // —— 第二行：插件写的说明。没有就不占地方，不编造 ——
+                    if !field.comment.is_empty() {
+                        let hint = ui.visuals().weak_text_color();
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&field.comment).size(11.5).color(hint),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.add_space(4.0);
+
+                    // —— 第三行：控件。宽度给满，字符串配置才看得见里面写了什么 ——
+                    let width = ui.available_width();
+                    match &field.value {
+                        serde_yaml::Value::Sequence(_) => {
+                            if let Some(next) = list_editor(ui, field, list_edit, list_inputs) {
+                                writes.push((field.path.clone(), next));
+                            }
+                        }
+                        scalar => {
+                            if let Some(next) =
+                                field_editor(ui, scalar_id(plugin, &field.path), scalar, width)
+                            {
+                                writes.push((field.path.clone(), next));
+                            }
                         }
                     }
                 });
-
-                // —— 第二行：插件写的说明。没有就不占地方，不编造 ——
-                if !field.comment.is_empty() {
-                    let hint = ui.visuals().weak_text_color();
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&field.comment).size(11.5).color(hint),
-                        )
-                        .wrap(),
-                    );
-                }
-                ui.add_space(4.0);
-
-                // —— 第三行：控件。宽度给满，字符串配置才看得见里面写了什么 ——
-                let width = ui.available_width();
-                match &field.value {
-                    serde_yaml::Value::Sequence(_) => {
-                        if let Some(next) = list_editor(ui, field, &mut list_edit, &mut list_inputs)
-                        {
-                            write = Some((field.path.clone(), next));
-                        }
-                    }
-                    scalar => {
-                        if let Some(next) =
-                            field_editor(ui, egui::Id::new(&field.path), scalar, width)
-                        {
-                            write = Some((field.path.clone(), next));
-                        }
-                    }
-                }
             }
         });
-
-        self.list_edit = list_edit;
-        self.list_inputs = list_inputs;
-        if let Some((path, value)) = write {
+        for (path, value) in writes {
             self.note(admin::set_plugin_field(plugin, &path, value));
-            // 值是从文件里读出来的，写完重取一遍，界面上才不会停在旧值上
-            self.plugins = admin::plugin_list();
-            // 列表被改写后，那条正在编辑的下标就可能指错了位置，直接收起来
-            self.list_edit = None;
+            self.plugin_fields = None;
         }
     }
 }
@@ -118,6 +148,10 @@ fn field_kind_hint(value: &serde_yaml::Value) -> String {
         serde_yaml::Value::Sequence(items) => format!("列表 · {} 项", items.len()),
         _ => String::new(),
     }
+}
+
+fn scalar_id(plugin: &str, path: &str) -> egui::Id {
+    egui::Id::new(("plugin_config", plugin, path))
 }
 
 /// 按配置值的类型选择控件，`width` 是这一行可用的宽度。返回 `Some` 表示值已修改。
@@ -143,26 +177,30 @@ fn field_editor(
         serde_yaml::Value::Number(current) => {
             let shown = current.to_string();
             // 数字不必整行，拉太长反而让人以为要填一大串
-            let text = text_edit_sized(ui, id, &shown, width.min(200.0));
-            if text == shown || text.is_empty() {
-                return None;
-            }
-            if current.is_i64() || current.is_u64() {
-                text.parse::<i64>()
-                    .ok()
-                    .and_then(|n| serde_yaml::to_value(n).ok())
-            } else {
-                text.parse::<f64>()
-                    .ok()
-                    .filter(|number| number.is_finite())
-                    .and_then(|n| serde_yaml::to_value(n).ok())
-            }
+            let text = text_edit_sized(ui, id, &shown, width.min(200.0))?;
+            parse_scalar(value, text)
         }
         serde_yaml::Value::String(current) => {
             // 文本占满整行：这类值最需要"看得全"
-            let text = text_edit_sized(ui, id, current, width.max(280.0));
-            (text != *current).then(|| serde_yaml::Value::String(text))
+            text_edit_sized(ui, id, current, width.max(280.0)).map(serde_yaml::Value::String)
         }
+        _ => None,
+    }
+}
+
+fn parse_scalar(value: &serde_yaml::Value, text: String) -> Option<serde_yaml::Value> {
+    match value {
+        serde_yaml::Value::String(_) => Some(serde_yaml::Value::String(text)),
+        serde_yaml::Value::Number(number) if number.is_i64() || number.is_u64() => text
+            .parse::<i64>()
+            .ok()
+            .map(serde_yaml::Value::from)
+            .or_else(|| text.parse::<u64>().ok().map(serde_yaml::Value::from)),
+        serde_yaml::Value::Number(_) => text
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(serde_yaml::Value::from),
         _ => None,
     }
 }
@@ -204,12 +242,13 @@ fn list_editor(
                     state.draft = draft.clone();
                 }
                 let enter =
-                    response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 if ui.button("保存").clicked() || enter {
-                    let sample = items.first();
-                    let mut next = items.clone();
-                    next[index] = list_item_from_text(&draft, sample);
-                    change = serde_yaml::to_value(next).ok();
+                    if draft != item_draft(item) {
+                        let mut next = items.clone();
+                        next[index] = list_item_from_text(&draft, Some(item));
+                        change = Some(serde_yaml::Value::Sequence(next));
+                    }
                     *edit = None;
                 }
                 if ui.button("取消").clicked() {
@@ -240,7 +279,7 @@ fn list_editor(
                         *edit = Some(ListEdit {
                             path: path.to_string(),
                             index,
-                            draft: text.clone(),
+                            draft: item_draft(item),
                         });
                     }
                 });
@@ -256,7 +295,7 @@ fn list_editor(
                 .hint_text("输入一条，点「插入」（回车也行）")
                 .desired_width((ui.available_width() - 80.0).max(140.0)),
         );
-        let enter = response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         inputs.insert(path.to_string(), text.clone());
         if (ui.button("插入").clicked() || enter) && !text.trim().is_empty() {
             let sample = items.first();
@@ -276,8 +315,15 @@ fn list_editor(
 fn item_text(value: &serde_yaml::Value) -> String {
     match value {
         serde_yaml::Value::String(text) if text.is_empty() => "（空字符串）".to_string(),
-        serde_yaml::Value::String(text) => text.clone(),
         serde_yaml::Value::Null => "（空）".to_string(),
+        other => item_draft(other),
+    }
+}
+
+fn item_draft(value: &serde_yaml::Value) -> String {
+    match value {
+        serde_yaml::Value::String(text) => text.clone(),
+        serde_yaml::Value::Null => String::new(),
         serde_yaml::Value::Bool(flag) => flag.to_string(),
         serde_yaml::Value::Number(number) => number.to_string(),
         // 走到这里说明数组里混进了表/数组——`plugin_fields` 已经挡掉了，留个兜底不至于空白
@@ -336,24 +382,29 @@ fn parse_bool(text: &str) -> Option<bool> {
 }
 
 /// 单行文本框：编辑期间用 `ui.memory` 里的临时值，避免"打了一半被判非法又跳回原值"。
-/// 与 [`int_edit`] 同一套路子——配置项被误改很难发现，所以不给拖拽。
+/// 单行框失焦（包括按回车）时提交草稿。
 ///
 /// `width` 由调用方决定：插件配置页给整行宽，短字段（端口、超时）给一个窄的。
-fn text_edit_sized(ui: &mut egui::Ui, id: egui::Id, value: &str, width: f32) -> String {
+fn text_edit_sized(ui: &mut egui::Ui, id: egui::Id, value: &str, width: f32) -> Option<String> {
     let text_id = id.with("text");
     let mut text = ui
-        .memory(|memory| memory.data.get_temp::<String>(text_id))
+        .memory(|memory| {
+            (memory.has_focus(text_id) || memory.had_focus_last_frame(text_id))
+                .then(|| memory.data.get_temp::<String>(text_id))
+                .flatten()
+        })
         .unwrap_or_else(|| value.to_string());
     let response = ui.add(
         egui::TextEdit::singleline(&mut text)
             .id(text_id)
             .desired_width(width),
     );
-    if !response.has_focus() && text != value {
-        text = value.to_string();
+    if response.has_focus() {
+        ui.data_mut(|data| data.insert_temp(text_id, text));
+        return None;
     }
-    ui.memory_mut(|memory| memory.data.insert_temp(text_id, text.clone()));
-    text
+    ui.data_mut(|data| data.remove::<String>(text_id));
+    (response.lost_focus() && text != value).then_some(text)
 }
 
 /// 一块色板：认 `#RRGGBB` 与 B 站那套 alpha 在前的 `#AARRGGBB`。认不出来返回 None。
@@ -371,6 +422,38 @@ fn swatch_color(hex: &str) -> Option<egui::Color32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_changes_are_committed_once_on_focus_loss() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("draft");
+        let text_id = id.with("text");
+        let frame = |events, focus: Option<bool>| {
+            let mut result = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        match focus {
+                            Some(true) => ui.memory_mut(|m| m.request_focus(text_id)),
+                            Some(false) => ui.memory_mut(|m| m.surrender_focus(text_id)),
+                            None => (),
+                        }
+                        result = text_edit_sized(ui, id, "", 200.0);
+                    });
+                },
+            );
+            result
+        };
+        assert_eq!(frame(vec![], Some(true)), None);
+        assert_eq!(frame(vec![egui::Event::Text("第一".into())], None), None);
+        assert_eq!(frame(vec![egui::Event::Text("第二".into())], None), None);
+        assert_eq!(frame(vec![], Some(false)).as_deref(), Some("第一第二"));
+        assert_eq!(frame(vec![], None), None);
+    }
 
     /// 色板认两种写法：`#RRGGBB`，以及 B 站那套 alpha 在前的 `#AARRGGBB`
     #[test]

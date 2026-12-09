@@ -23,6 +23,8 @@ axum = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }
+tempfile = { workspace = true }
+form_urlencoded = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 # 框架侧聊天记录缓存（runtime::chatlog）自带一个 SQLite 库；bundled 随包静态编译，

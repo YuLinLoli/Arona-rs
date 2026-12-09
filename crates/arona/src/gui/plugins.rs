@@ -11,27 +11,37 @@ impl AronaGui {
     ///
     /// 这里曾有一版只弹 toast 不关窗——而本应用是「点 × 收进托盘」的设计，
     /// 主循环永远不退出，重启标记就永远没人消费，表现为"升级后永远不重启"。
-    fn upgrade_plugin(&mut self, id: &str) {
+    fn upgrade_plugin(&mut self, ctx: &egui::Context, id: &str) {
         if let Some(path) = crate::runtime::dialog::pick_dll() {
             let result = crate::plugin::upgrade::upgrade_plugin(id, &path);
-            self.finish_plugin_change(result, "插件已替换，正在重启框架…");
+            self.finish_plugin_change(ctx, result, "插件已替换，正在重启框架…");
         }
     }
 
-    /// 「安装插件」：选一个**尚未安装**的 dll，落到 `plugins/<文件名去后缀>/`，
+    /// 「安装插件」：选一个**尚未安装**的 dll，落到 `plugins/<id>/`，
     /// 重启后由目录扫描装载。成功后与升级同一套排期关窗重启。
-    fn install_plugin(&mut self) {
+    fn install_plugin(&mut self, ctx: &egui::Context) {
         if let Some(path) = crate::runtime::dialog::pick_dll() {
             let result = crate::plugin::upgrade::install_plugin(&path);
-            self.finish_plugin_change(result, "插件已安装，正在重启框架…");
+            self.finish_plugin_change(ctx, result, "插件已安装，正在重启框架…");
         }
     }
 
-    fn finish_plugin_change(&mut self, result: Result<(), String>, success: &str) {
+    fn finish_plugin_change(
+        &mut self,
+        ctx: &egui::Context,
+        result: Result<(), String>,
+        success: &str,
+    ) {
         let restart = result.is_ok();
         self.note(result.map(|()| success.to_string()));
         if restart {
-            self.restart_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            let panel = self.panel;
+            self.spawn(ctx, async move {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                panel.request_quit();
+                super::Msg::Tray(super::tray::TrayAction::Quit)
+            });
         }
     }
 
@@ -42,11 +52,18 @@ impl AronaGui {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.button("刷新").clicked() {
+                self.plugin_fields = None;
                 self.plugins = admin::plugin_list();
             }
-            // 装一个还没登记的新插件：选 dll → ABI 体检 → plugins/<文件名>/ → 重启加载
-            if ui.button("安装插件").clicked() {
-                self.install_plugin();
+            // 装一个还没登记的新插件：选 dll → ABI 体检 → plugins/<id>/ → 重启加载
+            if ui
+                .add_enabled(
+                    !crate::plugin::upgrade::restart_requested(),
+                    egui::Button::new("安装插件"),
+                )
+                .clicked()
+            {
+                self.install_plugin(ui.ctx());
             }
         });
         ui.add_space(2.0);
@@ -105,7 +122,18 @@ impl AronaGui {
                 }
             });
         if let Some(id) = clicked {
-            self.selected_plugin = Some(id);
+            self.select_plugin(ui.ctx(), Some(id));
+        }
+    }
+
+    pub(super) fn select_plugin(&mut self, ctx: &egui::Context, id: Option<String>) {
+        if self.selected_plugin != id {
+            self.finish_config_edit(ctx);
+            self.selected_plugin = id;
+            self.plugin_fields = None;
+            self.list_edit = None;
+            self.list_inputs.clear();
+            self.plugin_group_input.clear();
         }
     }
 
@@ -176,7 +204,13 @@ impl AronaGui {
                                     .monospace()
                                     .size(12.0),
                             );
-                            if ui.button("升级插件").clicked() {
+                            if ui
+                                .add_enabled(
+                                    !crate::plugin::upgrade::restart_requested(),
+                                    egui::Button::new("升级插件"),
+                                )
+                                .clicked()
+                            {
                                 upgrade_clicked = true;
                             }
                         });
@@ -191,8 +225,10 @@ impl AronaGui {
                                 .monospace()
                                 .size(12.0),
                         );
-                        if ui.button("打开").clicked() {
-                            open_dir(&info.config_file);
+                        if ui.button("打开").clicked()
+                            && let Some(dir) = info.config_file.parent()
+                        {
+                            open_dir(dir);
                         }
                     });
                     ui.end_row();
@@ -216,7 +252,7 @@ impl AronaGui {
             self.plugins = admin::plugin_list();
         }
         if upgrade_clicked {
-            self.upgrade_plugin(&info.id);
+            self.upgrade_plugin(ui.ctx(), &info.id);
         }
     }
 

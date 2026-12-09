@@ -4,6 +4,8 @@ use eframe::egui;
 
 impl AronaGui {
     pub(super) fn logs(&mut self, ui: &mut egui::Ui) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(500));
         // 只在日志缓冲有新内容时重新取快照，避免每帧克隆
         let version = crate::runtime::log::live_version();
         if version != self.log_version {

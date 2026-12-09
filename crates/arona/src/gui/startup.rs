@@ -22,7 +22,13 @@ fn app_creator(
         crate::runtime::log::info(format!("管理面板已就绪（渲染后端: {attempt_name}）"));
         ready.store(true, Ordering::SeqCst);
         install_fonts(&cc.egui_ctx);
-        Ok(Box::new(AronaGui::new(handle, tx, rx, cc.egui_ctx.clone())))
+        Ok(Box::new(AronaGui::new(
+            handle,
+            tx,
+            rx,
+            cc.egui_ctx.clone(),
+            super::tray::Panel::from_context(cc),
+        )))
     })
 }
 
@@ -308,7 +314,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     crate::runtime::reactor::set(handle.clone());
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let bot_args = args.clone();
-    handle.spawn(async move {
+    let bot = handle.spawn(async move {
         if let Err(err) = crate::run_bot(bot_args, Some(shutdown_rx)).await {
             crate::runtime::crash::report("机器人运行失败", &err);
         }
@@ -389,12 +395,27 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     }
     // 关闭窗口 = 关闭机器人
     let _ = shutdown_tx.send(());
+    runtime.block_on(async {
+        if tokio::time::timeout(std::time::Duration::from_secs(5), bot)
+            .await
+            .is_err()
+        {
+            crate::runtime::log::warning("机器人关闭超时，正在结束运行时");
+        }
+    });
     runtime.shutdown_timeout(std::time::Duration::from_secs(5));
     // 「升级插件」挂的重启标记：正常收尾之后重新拉起自己，新进程加载的是已换好的 dll
     if crate::plugin::upgrade::restart_requested() {
         crate::runtime::log::info("插件已更新，正在重启框架");
         // 失败绝不能吞：用户面前是"关掉就没回来"，日志里必须留一句为什么
-        if let Err(err) = crate::runtime::relaunch::spawn_self(&args, &[], &[], &[], &[], &[]) {
+        if let Err(err) = crate::runtime::relaunch::spawn_self(
+            &args,
+            &[],
+            &[("ARONA_START_DELAY_MS", "1500")],
+            &[CRASH_GUARD_ENV],
+            &[],
+            &["--gui-attempt=", "--gui-handoff="],
+        ) {
             crate::runtime::log::error(format!("自动重启失败，请手动启动框架：{err}"));
         }
     }

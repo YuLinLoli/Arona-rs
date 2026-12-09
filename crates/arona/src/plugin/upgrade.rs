@@ -1,23 +1,11 @@
-//! 插件升级（方案 A：换文件 + 重启进程）。
-//!
-//! 为什么是"换文件 + 重启"而不是"运行期卸载重装"：dll 加载后句柄被
-//! [`std::mem::forget`](crate::plugin::dynamic) 掉，模块常驻不卸载（虚表指向模块代码段，
-//! 卸载后任何虚调用都是野指针）。所以不可能"卸掉旧的再装新的"——能做的只有：
-//!
-//! 1. 停用目标插件（收干净命令/订阅/任务）；
-//! 2. 把旧 dll `rename` 成 `.bak`（Windows 上已加载的 dll 不能删/覆盖，但**能改名**）；
-//! 3. 把新 dll 拷进原路径；
-//! 4. **清目录**：插件所在文件夹里除新 dll 外全删（老版本拷贝、.bak、旧资源——手动
-//!    上传的插件，目录里常攒多份老版本，`discover()` 同 id 撞车后谁生效全凭运气）；
-//! 5. 请求重启：框架正常收尾退出，然后自己拉起一个新进程（`relaunch::spawn_self`），
-//!    新进程启动时加载的已经是新文件，`.bak` 若因句柄没放清不掉，启动早期再补一刀。
-//!
-//! 流程对用户表现为"选个文件点一下，面板关掉几秒后自己回来，插件已换新"。
+//! 校验待安装的插件，暂存并替换动态库，然后请求 GUI 正常退出并重启。
 
-use std::path::Path;
+use crate::plugin::{dynamic, manager::PluginManager};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-use crate::plugin::manager::PluginManager;
+use tempfile::TempPath;
 
 /// 「收尾后重启」标记。
 ///
@@ -38,161 +26,158 @@ pub fn restart_requested() -> bool {
     RESTART.load(Ordering::SeqCst)
 }
 
-/// 把 `new_dll` 替换成 `plugin_id` 的新版本，并请求重启框架。
-///
-/// 这一步只做「校验 + 换文件 + 挂重启标记」，不负责真正拉起新进程——
-/// 重启发生在 [`crate::gui`] 主循环正常收尾之后（见 `relaunch::request_restart`），
-/// 保证旧进程的机器人、连接、调试口都先关干净，新进程不会撞端口。
-///
-/// **文件名沿用新上传的**：用户手里的 dll 带版本号（`xxx-0.4.12.dll`），升级后
-/// 目录里就该叫这个名，而不是把新内容塞回旧名字——旧名混着旧版本号只会误导。
-/// 旧文件（仍被本进程加载着）rename 成 `.bak`，重启后由启动期的
-/// [`crate::plugin::dynamic::cleanup_stale`] 删掉。
-pub fn upgrade_plugin(plugin_id: &str, new_dll: &Path) -> Result<(), String> {
+/// 替换已登记插件的动态库。所有可能失败的换文件步骤完成后才停用旧插件。
+pub fn upgrade_plugin(plugin_id: &str, new_library: &Path) -> Result<(), String> {
+    change_plugin(Some(plugin_id), new_library)
+}
+
+/// 按插件声明的 ID 安装到 `plugins/<id>/`，成功后由 [`request_restart`] 请求重启。
+pub fn install_plugin(new_library: &Path) -> Result<(), String> {
+    change_plugin(None, new_library)
+}
+
+fn change_plugin(upgrade: Option<&str>, source: &Path) -> Result<(), String> {
+    static CHANGE: Mutex<()> = Mutex::new(());
+    let _guard = CHANGE
+        .try_lock()
+        .map_err(|_| "另一项插件更新正在进行或已中断")?;
+    if restart_requested() {
+        return Err("插件已更新，请等待框架重启".into());
+    }
+    if !source.is_file() || !dynamic::is_plugin_library(source) {
+        return Err(format!(
+            "请选择可加载的 .{} 插件文件",
+            dynamic::library_extension()
+        ));
+    }
+    let name = source.file_name().ok_or("无法读取插件文件名")?;
+    let root = crate::runtime::paths::plugins_dir();
+    // 检查的字节就是之后发布的字节。暂存文件的扩展名不会被 discover 扫到。
+    let stage = tempfile::Builder::new()
+        .suffix(".pending")
+        .tempfile_in(&root)
+        .map_err(|err| format!("无法创建暂存文件：{err}"))?
+        .into_temp_path();
+    std::fs::copy(source, &stage).map_err(|err| format!("复制插件失败：{err}"))?;
+    let id = dynamic::inspect_id(&stage)?;
+    match upgrade {
+        Some(expected) => replace_installed(expected, &id, source, name, stage, &root)?,
+        None => install_new(&id, name, stage, &root)?,
+    }
+    crate::runtime::log::info_green(format!("插件「{id}」的新文件已就位，正在重启框架"));
+    request_restart();
+    Ok(())
+}
+
+fn replace_installed(
+    expected: &str,
+    id: &str,
+    source: &Path,
+    name: &OsStr,
+    stage: TempPath,
+    root: &Path,
+) -> Result<(), String> {
     let manager = PluginManager::global();
     let plugin = manager
-        .find(plugin_id)
-        .ok_or_else(|| format!("没找到插件「{plugin_id}」"))?;
-    let target = plugin
-        .library_path()
-        .ok_or_else(|| format!("「{plugin_id}」是内置插件，不通过文件升级"))?
-        .to_path_buf();
-
-    // —— 校验选中的文件 ——
-    if !new_dll.is_file() {
-        return Err("选中的文件不存在".to_string());
+        .find(expected)
+        .ok_or_else(|| format!("没找到插件「{expected}」"))?;
+    if id != plugin.id() {
+        return Err(format!("所选文件属于「{id}」，当前升级的是「{expected}」"));
     }
-    let is_dll = new_dll
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
-    if !is_dll {
-        return Err("只能选 .dll 文件".to_string());
+    let old = plugin.library_path().ok_or("内置插件不能通过文件升级")?;
+    if old.canonicalize().map_err(|err| err.to_string())?
+        == source.canonicalize().map_err(|err| err.to_string())?
+    {
+        return Err("选中的是当前已安装的插件文件".into());
     }
-
-    // 替换前体检：能过握手才换，否则重启后才发现是个坏文件，白折腾一轮
-    // SAFETY: new_dll 是用户选出来的本地文件，与本插件同为宿主进程内的可信代码
-    unsafe { crate::plugin::dynamic::validate(new_dll) }
-        .map_err(|reason| format!("新文件不是本框架能用的插件：{reason}"))?;
-
-    // 停用目标插件：虽然马上要重启，但先停一次能保证它的 stop() 在旧文件上跑完，
-    // 且停用顺序走的是框架那套依赖/回收逻辑，不会留个半拉子状态到退出
+    let dir = old.parent().ok_or("插件文件缺少父目录")?;
+    let target = dir.join(name);
+    let flat = dir == root;
+    if !flat
+        && manager.snapshot().iter().any(|other| {
+            other.id() != plugin.id() && other.library_path().and_then(|p| p.parent()) == Some(dir)
+        })
+    {
+        return Err("多个已加载插件共用此目录，请先将插件分目录存放".into());
+    }
+    let backup = replace_library(old, &target, stage)?;
     if plugin.state().is_running() {
         manager.disable(&plugin);
     }
+    if flat {
+        let _ = std::fs::remove_file(&backup);
+    } else {
+        wipe_plugin_dir_except(&target, root);
+    }
+    Ok(())
+}
 
-    // —— 换文件：新文件用**它自己的名字**落进插件目录 ——
-    let plugin_dir = target
-        .parent()
-        .ok_or_else(|| format!("插件路径异常（没有父目录）：{}", target.display()))?
-        .to_path_buf();
-    let new_target = plugin_dir.join(
-        new_dll
-            .file_name()
-            .ok_or_else(|| format!("选中的文件名异常：{}", new_dll.display()))?,
-    );
-    let bak = {
-        let mut name = target.as_os_str().to_owned();
-        name.push(".bak");
-        std::path::PathBuf::from(name)
-    };
-    // 上次升级的残留（那次进程早已退出，句柄已放，现在能删）
-    let _ = std::fs::remove_file(&bak);
-    std::fs::rename(&target, &bak).map_err(|err| format!("改名旧插件失败：{err}"))?;
-    if let Err(err) = std::fs::copy(new_dll, &new_target) {
-        // 拷失败就把旧的改回来，别让插件消失（名字不同就删掉写了一半的新文件）
-        let _ = std::fs::rename(&bak, &target);
-        if new_target != target {
-            let _ = std::fs::remove_file(&new_target);
+fn install_new(id: &str, name: &OsStr, stage: TempPath, root: &Path) -> Result<(), String> {
+    if PluginManager::global().find(id).is_some() {
+        return Err(format!("插件「{id}」已安装，请在详情页选择升级插件"));
+    }
+    if Path::new(id).file_name() != Some(OsStr::new(id))
+        || id.contains(['/', '\\', ':'])
+        || id.trim().is_empty()
+        || id.ends_with(['.', ' '])
+    {
+        return Err(format!("插件 ID 不能用作目录名：{id:?}"));
+    }
+    let dir = root.join(id);
+    std::fs::create_dir_all(&dir).map_err(|err| format!("创建插件目录失败：{err}"))?;
+    let resolved_root = root.canonicalize().map_err(|err| err.to_string())?;
+    if dir.canonicalize().map_err(|err| err.to_string())? != resolved_root.join(id) {
+        return Err("安装目录指向其他位置".into());
+    }
+    for entry in dir.read_dir().map_err(|err| err.to_string())? {
+        if dynamic::is_plugin_library(&entry.map_err(|err| err.to_string())?.path()) {
+            return Err(format!("目录 {} 已有插件文件", dir.display()));
         }
-        return Err(format!("写入新插件失败：{err}"));
     }
-
-    // —— 清目录：留下这次升级选中的文件即可（用户明确要求）——
-    wipe_plugin_dir_except(&new_target, &crate::runtime::paths::plugins_dir());
-
-    crate::runtime::log::info_green(format!(
-        "插件「{}」的新文件已就位（{}），正在重启框架",
-        plugin.meta().name,
-        new_target.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    // 挂重启标记：GUI 主循环收尾后据此拉起新进程
-    request_restart();
+    stage
+        .persist_noclobber(dir.join(name))
+        .map_err(|err| format!("安装插件失败：{err}"))?;
     Ok(())
 }
 
-/// 安装一个**新**插件：校验 ABI → 落到 `plugins/<文件名去后缀>/` → 请求重启。
-///
-/// 与 [`upgrade_plugin`] 的差别：没有已登记的插件可查路径，目录名取 dll 文件名
-/// 去后缀（推荐布局：每个插件独占一个目录，资源文件放得下）；若是往一个曾有
-/// 插件的目录里重装，[`wipe_plugin_dir_except`] 会把旧的清干净。
-pub fn install_plugin(new_dll: &Path) -> Result<(), String> {
-    if !new_dll.is_file() {
-        return Err("选中的文件不存在".to_string());
+fn replace_library(old: &Path, target: &Path, stage: TempPath) -> Result<PathBuf, String> {
+    let mut name = old.as_os_str().to_owned();
+    name.push(".bak");
+    let backup = PathBuf::from(name);
+    if backup.try_exists().map_err(|err| err.to_string())? {
+        return Err(format!("上次升级的备份仍在 {}", backup.display()));
     }
-    let is_dll = new_dll
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
-    if !is_dll {
-        return Err("只能选 .dll 文件".to_string());
+    std::fs::rename(old, &backup).map_err(|err| format!("改名旧插件失败：{err}"))?;
+    if let Err(err) = stage.persist_noclobber(target) {
+        std::fs::rename(&backup, old).map_err(|restore| {
+            format!(
+                "写入新插件失败：{err}。恢复旧文件失败：{restore}，备份在 {}",
+                backup.display()
+            )
+        })?;
+        return Err(format!("写入新插件失败，已恢复旧文件：{err}"));
     }
-    // SAFETY: new_dll 是用户选出来的本地文件，与本插件同为宿主进程内的可信代码
-    unsafe { crate::plugin::dynamic::validate(new_dll) }
-        .map_err(|reason| format!("不是本框架能用的插件：{reason}"))?;
-
-    let file_name = new_dll
-        .file_name()
-        .ok_or_else(|| format!("选中的文件名异常：{}", new_dll.display()))?;
-    let stem = new_dll
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .ok_or_else(|| format!("选中的文件名异常：{}", new_dll.display()))?;
-    let dir = crate::runtime::paths::plugins_dir().join(stem);
-    std::fs::create_dir_all(&dir).map_err(|err| format!("建插件目录失败：{err}"))?;
-    let target = dir.join(file_name);
-    std::fs::copy(new_dll, &target).map_err(|err| format!("写入插件失败：{err}"))?;
-
-    // 重装进旧目录时把残留清干净；全新目录则只有这一个文件
-    wipe_plugin_dir_except(&target, &crate::runtime::paths::plugins_dir());
-
-    crate::runtime::log::info_green(format!(
-        "插件已安装（{}），正在重启框架",
-        target.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    request_restart();
-    Ok(())
+    Ok(backup)
 }
 
-/// 换完文件后清空插件所在目录、只留刚选中的这份。
-///
-/// 手动上传的插件，目录里常攒着多份老版本（`-0.1.6.dll`、`-0.1.7.dll`、`.bak`…），
-/// [`crate::plugin::dynamic::discover`] 会挨个加载，同 id 撞车后谁生效全凭排序运气。
-/// 升级正是清理的时机：反正是手动上传的，除了刚选中的这份**全删**（用户原话），
-/// 新文件要不要、是不是更新，[`crate::plugin::dynamic::validate`] 的 ABI 体检已经把关。
-///
-/// 范围分两种：
-/// - dll 在 `plugins/<子目录>/` 里 → 清整个子目录（插件带的资源文件也一起走，用户认可）；
-/// - dll 直接躺在 `plugins/` 根上 → 不能殃及邻居插件，只删**自己的** `.bak`，
-///   其余交给启动时的 [`crate::plugin::dynamic::cleanup_stale`]。
-///
-/// 已加载的旧 dll（刚 rename 成的 `.bak`）句柄还开着，Windows 上可能删不掉——
-/// 删不掉不报错，留给下次启动的 `cleanup_stale` 兜底。
+/// 只清理插件独占的子目录，根目录的备份由调用方按旧库的确切路径处理。
 fn wipe_plugin_dir_except(keep: &Path, plugins_root: &Path) {
-    let Some(dir) = keep.parent() else {
+    let Some(dir) = keep.parent() else { return };
+    let Ok(root) = plugins_root.canonicalize() else {
         return;
     };
-    // 直接躺在 plugins/ 根上的插件：范围收到「自己的 .bak」，别的全是邻居的
-    let flat = dir == plugins_root;
+    let Some(name) = dir.file_name() else { return };
+    if dir.parent() != Some(plugins_root)
+        || dir.canonicalize().ok().as_deref() != Some(&root.join(name))
+    {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path == *keep {
-            continue;
-        }
-        if flat && path.extension().and_then(|ext| ext.to_str()) != Some("bak") {
             continue;
         }
         let result = if path.is_dir() {
@@ -240,9 +225,9 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// 根目录布局：只删自己的 .bak，邻居插件与子目录一个字节都不能碰。
+    /// 专用目录清理不处理根目录，连 .bak 也留给调用方按确切路径处理。
     #[test]
-    fn flat_wipe_only_takes_the_bak() {
+    fn flat_wipe_leaves_shared_root_alone() {
         let root = std::env::temp_dir().join(format!("arona-wipe-flat-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let keep = root.join("myplugin.dll");
@@ -254,20 +239,26 @@ mod tests {
         wipe_plugin_dir_except(&keep, &root);
 
         assert!(keep.is_file());
-        assert!(!root.join("myplugin.dll.bak").exists(), ".bak 应被删");
+        assert!(root.join("myplugin.dll.bak").exists());
         assert!(root.join("neighbor.dll").is_file(), "邻居插件不能动");
         assert!(root.join("otherplugin").is_dir(), "邻居子目录不能动");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// `.bak` 的命名必须稳定：`foo.dll` -> `foo.dll.bak`。
-    /// 这个约定被 cleanup_stale 与 upgrade 两处依赖，改一边另一边就对不上。
     #[test]
-    fn backup_suffix_is_predictable() {
-        let target = std::path::PathBuf::from("plugins/foo.dll");
-        let mut name = target.as_os_str().to_owned();
-        name.push(".bak");
-        let bak = std::path::PathBuf::from(name);
-        assert_eq!(bak, std::path::PathBuf::from("plugins/foo.dll.bak"));
+    fn failed_replacement_preserves_both_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.dll");
+        let occupied = dir.path().join("other.dll");
+        std::fs::write(&old, b"installed").unwrap();
+        std::fs::write(&occupied, b"unrelated").unwrap();
+        let stage = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        std::fs::write(&stage, b"new").unwrap();
+        assert!(replace_library(&old, &occupied, stage).is_err());
+        assert_eq!(std::fs::read(old).unwrap(), b"installed");
+        assert_eq!(std::fs::read(occupied).unwrap(), b"unrelated");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 2);
     }
 }

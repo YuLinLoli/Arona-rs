@@ -178,9 +178,13 @@ impl AronaGui {
             for key in keys {
                 let header = format!("{key} · {}", type_name(&config, &key));
                 let is_open = self.expanded.as_deref() == Some(key.as_str());
+                if is_open {
+                    self.expanded = None;
+                }
                 egui::CollapsingHeader::new(header)
+                    .id_salt(("connection_editor", &key))
                     .default_open(false)
-                    .open(if is_open { Some(true) } else { None })
+                    .open(is_open.then_some(true))
                     .show(ui, |ui| {
                         if let Some(config) = self.onebot.as_mut() {
                             if let Some(conn) = config.connections.get_mut(&key) {

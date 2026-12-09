@@ -623,14 +623,19 @@ fn save_settings_to(path: &Path, settings: &Settings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| format!("建配置目录失败: {err}"))?;
     }
+    let yaml = serde_yaml::to_string(settings).map_err(|err| err.to_string())?;
     let text = format!(
-        "# Arona 调试接口（GUI「关于」页也能改）。enabled 只影响这个只读端点，不影响机器人本身；\n\
-         # lan=true 时绑 0.0.0.0（局域网可访问，必须有 token），false 只绑 127.0.0.1；\n\
-         # group 是发送自检的调试群号（0 表示不配）。\n\
-         enabled: {}\nport: {}\nlan: {}\ngroup: {}\ntoken: \"{}\"\n",
-        settings.enabled, settings.port, settings.lan, settings.group, settings.token
+        "# Arona 调试接口（GUI「关于」页也能改）。\n\
+        # lan 控制局域网访问，group 是发送自检的群号（0 表示未配置）。\n{yaml}"
     );
-    std::fs::write(path, text).map_err(|err| format!("写 {} 失败: {err}", path.display()))
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
+        .map_err(|err| format!("创建调试设置暂存文件失败：{err}"))?;
+    file.write_all(text.as_bytes())
+        .map_err(|err| err.to_string())?;
+    file.persist(path)
+        .map_err(|err| format!("写 {} 失败: {err}", path.display()))?;
+    Ok(())
 }
 
 /// 生成够长的令牌：两个 UUID v4 拼成 64 个十六进制字符
@@ -644,8 +649,13 @@ fn new_token() -> String {
 
 struct Running {
     addr: SocketAddr,
-    stop: tokio::sync::oneshot::Sender<()>,
+    config: tokio::sync::watch::Sender<ServeConfig>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
 }
+
+// apply 和启动参数共用一把异步锁，覆盖换监听与配置落盘的完整过程。
+static LIFECYCLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn running() -> &'static std::sync::Mutex<Option<Running>> {
     static RUNNING: OnceLock<std::sync::Mutex<Option<Running>>> = OnceLock::new();
@@ -654,22 +664,42 @@ fn running() -> &'static std::sync::Mutex<Option<Running>> {
 
 /// 当前监听地址；没开就是 `None`（GUI 用它显示状态）
 pub fn listening_at() -> Option<SocketAddr> {
-    running()
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|run| run.addr))
+    running().lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .filter(|run| run.stop.is_some())
+            .map(|run| run.addr)
+    })
 }
 
 /// 停掉当前监听。没开时是空操作，可以随便调。
 pub fn stop() {
     if let Ok(mut guard) = running().lock() {
-        if let Some(run) = guard.take() {
-            let _ = run.stop.send(());
+        if let Some(stop) = guard.as_mut().and_then(|run| run.stop.take()) {
+            let _ = stop.send(());
         }
     }
 }
 
-/// 按设置启停：先关旧的，再按 `enabled` 决定起不起；成功后落盘。
+async fn stop_and_wait() {
+    let old = running().lock().unwrap().take();
+    if let Some(mut old) = old {
+        if let Some(stop) = old.stop.take() {
+            let _ = stop.send(());
+        }
+        let _ = old.task.await;
+    }
+}
+
+fn active_config() -> Option<ServeConfig> {
+    let guard = running().lock().unwrap();
+    let run = guard.as_ref().filter(|run| run.stop.is_some())?;
+    let mut config = run.config.borrow().clone();
+    config.bind = run.addr.to_string();
+    Some(config)
+}
+
+/// 应用监听地址、令牌和调试群并保存设置。写盘失败时恢复之前的监听配置。
 ///
 /// GUI 的「确认生效」与启动参数走同一条路，两边行为不会分叉。
 /// 返回一句给人看的结果，失败是说得出原因的那种（端口被占、权限不足等）。
@@ -681,9 +711,10 @@ pub async fn apply(settings: &Settings) -> Result<String, String> {
     if settings.port == 0 {
         return Err("端口不能写 0".to_string());
     }
-    stop();
+    let _guard = LIFECYCLE.lock().await;
     if !settings.enabled {
         save_settings(&settings)?;
+        stop_and_wait().await;
         crate::runtime::log::info("调试接口已关闭");
         return Ok("调试接口已关闭".to_string());
     }
@@ -694,8 +725,18 @@ pub async fn apply(settings: &Settings) -> Result<String, String> {
         log_tail: DEFAULT_LOG_TAIL,
         group: settings.group,
     };
-    let addr = serve(&config).await?;
-    save_settings(&settings)?;
+    let old = active_config();
+    let addr = http::reconfigure(&config).await?;
+    if let Err(err) = save_settings(&settings) {
+        if let Some(old) = old {
+            http::reconfigure(&old)
+                .await
+                .map_err(|restore| format!("{err}。恢复原调试设置失败：{restore}"))?;
+        } else {
+            stop_and_wait().await;
+        }
+        return Err(err);
+    }
     crate::runtime::log::info_green(format!("调试接口已启用: http://{addr}/debug/snapshot"));
     Ok(format!("已启用：http://{addr}/debug/snapshot"))
 }
@@ -708,7 +749,7 @@ pub struct ServeConfig {
     pub bind: String,
     pub token: Option<String>,
     pub log_tail: usize,
-    /// 调试群号：`/debug/to-group` 的收件地址，`0` 表示没配
+    /// 调试群号：`/debug/send-test` 的收件地址，`0` 表示没配
     pub group: i64,
 }
 
@@ -786,218 +827,7 @@ pub fn is_loopback(bind: &str) -> bool {
 
 // ==================== HTTP 接口 ====================
 
-mod http {
-    use super::*;
-    use axum::Router;
-    use axum::extract::State;
-    use axum::http::{HeaderMap, StatusCode, Uri};
-    use axum::response::{Html, IntoResponse, Response};
-    use axum::routing::get;
-
-    #[derive(Clone)]
-    struct Api {
-        token: Option<String>,
-        log_tail: usize,
-        /// 调试群号：发送自检的默认收件地址
-        group: i64,
-    }
-
-    /// 起调试口：绑定、鉴权、挂路由。调用方必须已在 tokio 运行时里。
-    ///
-    /// 会先停掉已有的监听再绑：同一份进程不该同时开两个口，而且旧 listener 不先放开，
-    /// 改端口后重绑同一个端口会直接失败。
-    pub async fn serve(config: &ServeConfig) -> Result<SocketAddr, String> {
-        // 参数不合法就别动现有的监听：配置写错不该把正在跑的那个也停掉
-        if config.token.is_none() && !is_loopback(&config.bind) {
-            return Err(format!(
-                "调试接口绑在 {} 上却没有 token；绑非回环地址必须给 --debug-token=<令牌>",
-                config.bind
-            ));
-        }
-        stop();
-        let listener = tokio::net::TcpListener::bind(&config.bind)
-            .await
-            .map_err(|err| format!("调试接口绑定 {} 失败: {err}", config.bind))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|err| format!("读不到调试接口的本地地址: {err}"))?;
-
-        let api = Api {
-            token: config.token.clone(),
-            log_tail: config.log_tail,
-            group: config.group,
-        };
-        let app = Router::new()
-            .route("/", get(index))
-            .route("/debug/snapshot", get(snapshot_route))
-            .route("/debug/logs", get(logs))
-            .route("/debug/send-test", get(send_test))
-            .route("/debug/healthz", get(healthz))
-            .with_state(api);
-
-        // 关停靠这条 oneshot：GUI 点「关闭」或改了端口，都得让旧 listener 真正退出。
-        // 否则端口一直占着，会出现"旧的还能连、新的也起不来"的鬼现象。
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(async move {
-            let server = axum::serve(listener, app).with_graceful_shutdown(async {
-                let _ = stop_rx.await;
-            });
-            if let Err(err) = server.await {
-                crate::runtime::log::error(format!("调试接口已停止: {err}"));
-            }
-        });
-        if let Ok(mut guard) = super::running().lock() {
-            *guard = Some(super::Running {
-                addr,
-                stop: stop_tx,
-            });
-        }
-        Ok(addr)
-    }
-
-    /// 令牌对不对。比较用整串相等——这里防的是"随手扫到的端口"，不是抗时序攻击的场景，
-    /// 而且令牌本身要求够长（见 [`ServeConfig::token`] 的说明）。
-    fn allowed(api: &Api, headers: &HeaderMap, uri: &Uri) -> bool {
-        let Some(expected) = api.token.as_deref() else {
-            return true;
-        };
-        if let Some(value) = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-        {
-            if value == expected {
-                return true;
-            }
-        }
-        uri.query()
-            .into_iter()
-            .flat_map(|query| query.split('&'))
-            .filter_map(|pair| pair.split_once('='))
-            .any(|(key, value)| key == "token" && value == expected)
-    }
-
-    fn unauthorized() -> Response {
-        (
-            StatusCode::UNAUTHORIZED,
-            [("content-type", "text/plain; charset=utf-8")],
-            "缺少或错误的 token：加 Authorization: Bearer <token>，或 ?token=<token>",
-        )
-            .into_response()
-    }
-
-    async fn index() -> Html<&'static str> {
-        Html(
-            r#"<!doctype html><meta charset="utf-8"><title>Arona 运行期自省</title>
-<style>body{font:14px/1.6 system-ui,sans-serif;margin:2rem;max-width:52rem}
-input{width:22rem;padding:.3rem}pre{background:#f4f4f6;padding:1rem;overflow:auto;max-height:60vh}</style>
-<h2>Arona 运行期自省</h2>
-<p>令牌：<input id="t" placeholder="--debug-token 给的那个"> <button onclick="load()">取快照</button></p>
-<pre id="out">（尚未加载）</pre>
-<script>
-async function load(){
-  const t=document.getElementById('t').value.trim();
-  const r=await fetch('/debug/snapshot?token='+encodeURIComponent(t));
-  document.getElementById('out').textContent=await r.text();
-}
-</script>"#,
-        )
-    }
-
-    async fn healthz() -> &'static str {
-        "ok"
-    }
-
-    /// 从查询串里取一个参数（`?a=1&b=2`）。不引 `Query` 提取器：这里只要几个可选值，
-    /// 手写一遍比给每个 handler 定义结构体省事，也避免 `serde_urlencoded` 那一串依赖。
-    fn query_param(uri: &Uri, key: &str) -> Option<String> {
-        uri.query()
-            .into_iter()
-            .flat_map(|query| query.split('&'))
-            .filter_map(|pair| pair.split_once('='))
-            .find(|(name, _)| *name == key)
-            .map(|(_, value)| value.to_string())
-    }
-
-    /// 往调试群发一条带固定前缀的测试消息，用来确认**发送链路**通不通。
-    ///
-    /// 读状态走 `/debug/snapshot`（Agent 直接读端口），这条只回答一个问句：
-    /// 「现在这一秒，机器人能不能把消息送进这个群」。返回里带 message_id 与耗时，
-    /// 主人那边看群有没有弹出消息，两边一对就知道断在哪一层（插件没发 / 端口 / OneBot / 群号错）。
-    async fn send_test(State(api): State<Api>, headers: HeaderMap, uri: Uri) -> Response {
-        if !allowed(&api, &headers, &uri) {
-            return unauthorized();
-        }
-        let group = query_param(&uri, "group")
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(api.group);
-        if group <= 0 {
-            return (
-                StatusCode::BAD_REQUEST,
-                "没有配置调试群：GUI「关于」页填一个群号，或请求时带 ?group=<群号>",
-            )
-                .into_response();
-        }
-        let text = super::test_message(&query_param(&uri, "text").unwrap_or_default());
-        let started = std::time::Instant::now();
-        match crate::bot::Bot::current()
-            .api()
-            .send_group_msg(group, text)
-            .await
-        {
-            Ok(id) => (
-                StatusCode::OK,
-                format!(
-                    "已投递到群 {group}：message_id={id}，耗时 {} ms。请主人在群里确认是否收到。",
-                    started.elapsed().as_millis()
-                ),
-            )
-                .into_response(),
-            Err(err) => (
-                StatusCode::BAD_GATEWAY,
-                format!("投递到群 {group} 失败：{err}。先确认 OneBot 在线、机器人确实在这个群里。"),
-            )
-                .into_response(),
-        }
-    }
-
-    async fn snapshot_route(State(api): State<Api>, headers: HeaderMap, uri: Uri) -> Response {
-        if !allowed(&api, &headers, &uri) {
-            return unauthorized();
-        }
-        let tail = query_param(&uri, "tail")
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(api.log_tail);
-        let mut snap = super::snapshot();
-        snap.logs = collect_logs(tail);
-        (
-            StatusCode::OK,
-            [("content-type", "application/json; charset=utf-8")],
-            to_json(&snap),
-        )
-            .into_response()
-    }
-
-    async fn logs(State(api): State<Api>, headers: HeaderMap, uri: Uri) -> Response {
-        if !allowed(&api, &headers, &uri) {
-            return unauthorized();
-        }
-        let tail = query_param(&uri, "tail")
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(api.log_tail);
-        let text = collect_logs(tail)
-            .into_iter()
-            .map(|line| format!("{} {}", line.time, line.text))
-            .collect::<Vec<_>>()
-            .join("\n");
-        (
-            StatusCode::OK,
-            [("content-type", "text/plain; charset=utf-8")],
-            text,
-        )
-            .into_response()
-    }
-}
+mod http;
 
 pub use http::serve;
 
@@ -1009,7 +839,8 @@ pub async fn start(args: &[String]) {
 
     // 启动参数优先（临时排障用）；没有参数就按 config/debug.yml 里存的那份走——
     // 否则 GUI 里打开开关、重启之后又变回关，用户会以为设置没保存。
-    if let Some(config) = requested(args) {
+    if let Some(mut config) = requested(args) {
+        config.group = load_settings().group;
         match serve(&config).await {
             Ok(addr) => {
                 let token = match config.token.as_deref() {
@@ -1054,7 +885,7 @@ mod tests {
 
     /// 监听地址是进程级单例，两个用例同时起会互相 `stop()`。串起来跑。
     /// （同 `runtime::log` 里那个 `LIVE_LOG_TEST_LOCK` 的理由。）
-    static HTTP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static HTTP_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// 等某个端口的连接真的被拒。
     ///
@@ -1155,7 +986,7 @@ mod tests {
     /// 端到端：真的起一个监听、真的发 HTTP。端口给 0 让系统挑，避免和本机别的东西撞。
     #[tokio::test]
     async fn http_serves_snapshot_and_enforces_the_token() {
-        let _guard = HTTP_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _guard = HTTP_TEST_LOCK.lock().await;
         let config = ServeConfig {
             bind: "127.0.0.1:0".to_string(),
             token: Some("secret-token-123".to_string()),
@@ -1193,6 +1024,7 @@ mod tests {
             .await
             .expect("请求失败");
         assert_eq!(health.text().await.unwrap(), "ok");
+        stop_and_wait().await;
     }
 
     /// 绑到非回环地址却不给 token：宁可不启动，也不把管理面板的钥匙丢在门口
@@ -1220,7 +1052,7 @@ mod tests {
             port: 8899,
             lan: true,
             group: 123456,
-            token: "abcdef123456".to_string(),
+            token: "含引号\"、反斜杠\\与换行\n".to_string(),
         };
         save_settings_to(&path, &settings).expect("写设置失败");
         assert_eq!(load_settings_from(&path), settings);
@@ -1254,7 +1086,7 @@ mod tests {
     /// 启停要真的换端口：旧 listener 必须退出，否则用户会以为"改了没生效"
     #[tokio::test]
     async fn serve_moves_to_a_new_port_and_stop_closes_it() {
-        let _guard = HTTP_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _guard = HTTP_TEST_LOCK.lock().await;
         let first = ServeConfig {
             bind: "127.0.0.1:0".to_string(),
             token: Some("t0ken-aaaa".to_string()),
@@ -1281,6 +1113,54 @@ mod tests {
         stop();
         assert!(listening_at().is_none());
         assert!(eventually_refuses(second_addr).await, "停掉之后不该还能连");
+    }
+
+    #[tokio::test]
+    async fn reconfiguring_the_same_port_swaps_credentials_and_preserves_service_on_failure() {
+        let _guard = HTTP_TEST_LOCK.lock().await;
+        let mut config = ServeConfig {
+            bind: "127.0.0.1:0".into(),
+            token: Some("before".into()),
+            ..Default::default()
+        };
+        let addr = serve(&config).await.unwrap();
+        config.bind = addr.to_string();
+        config.token = Some("带 空格&+%".into());
+        config.group = 123;
+        assert_eq!(serve(&config).await.unwrap(), addr);
+        let client = reqwest::Client::new();
+        let endpoint = format!("http://{addr}/debug/logs");
+        let response = client
+            .get(&endpoint)
+            .bearer_auth("before")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = ServeConfig {
+            bind: occupied.local_addr().unwrap().to_string(),
+            ..config.clone()
+        };
+        assert!(serve(&other).await.is_err());
+        let token = config.token.as_deref().unwrap();
+        let response = client
+            .get(&endpoint)
+            .query(&[("token", token)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let response = client
+            .get(format!("http://{addr}/debug/send-test"))
+            .query(&[("token", token), ("group", "456")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+        stop();
+        assert_eq!(serve(&config).await.unwrap(), addr);
+        stop_and_wait().await;
     }
 
     /// 自检消息的固定前缀是安全边界：令牌泄露也只能发这种带标记的消息

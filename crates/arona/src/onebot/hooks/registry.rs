@@ -223,19 +223,7 @@ impl HookRegistry {
 
     /// 已订阅的钩子数（入站 + 出站，GUI「插件管理」页展示）
     pub fn hook_count(&self, plugin: &str) -> usize {
-        self.hooks
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|hook| hook.plugin == plugin)
-            .count()
-            + self
-                .outbound
-                .read()
-                .unwrap()
-                .iter()
-                .filter(|hook| hook.plugin == plugin)
-                .count()
+        self.count_of_plugin(plugin)
     }
 
     /// 全部钩子的订阅概览：(插件名, 订阅范围展示名)

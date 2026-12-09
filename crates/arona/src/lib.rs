@@ -46,6 +46,12 @@ pub(crate) fn find_arg(args: &[String], prefix: &str) -> Option<String> {
 /// 框架总入口：完成提权/软件渲染兜底/GUI 或命令行模式的选择，随后运行机器人主流程。
 /// 调用前应已通过 [`plugin::register`] 注册好全部插件。
 pub fn run(args: Vec<String>) {
+    if let [_, flag, path] = args.as_slice()
+        && flag == plugin::dynamic::INSPECT_ARG
+    {
+        plugin::dynamic::report_id(std::path::Path::new(path));
+        return;
+    }
     // 第一件事就是接上 log 门面：wgpu/glutin 的失败原因（比如 DX12 后端创建失败）
     // 只在 debug 级别记录，不装 logger 会完全看不到，GUI 起不来时等于两眼一抹黑
     runtime::log::install_logger();

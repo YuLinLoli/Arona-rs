@@ -15,8 +15,10 @@ impl AronaGui {
         self.members_error = None;
         self.members_for = Some(group_id);
         self.members.clear();
+        self.member_request = self.member_request.wrapping_add(1);
+        let request = self.member_request;
         self.spawn(ctx, async move {
-            Msg::Members(group_id, admin::group_members(group_id).await)
+            Msg::Members(group_id, request, admin::group_members(group_id).await)
         });
     }
 
@@ -299,17 +301,17 @@ impl AronaGui {
                                 if ui.checkbox(&mut group_black, "").changed() {
                                     let result =
                                         admin::set_group_blacklist(group_id, user_id, group_black);
+                                    if result.is_ok() {
+                                        self.members[index].blacklisted = group_black;
+                                    }
                                     self.note(result);
-                                    self.members[index].blacklisted = group_black;
                                 }
                                 if ui.checkbox(&mut global_black, "").changed() {
                                     let result = admin::set_global_blacklist(user_id, global_black);
-                                    self.note(result);
-                                    for member in self.members.iter_mut() {
-                                        if member.user_id == user_id {
-                                            member.global_blacklisted = global_black;
-                                        }
+                                    if result.is_ok() {
+                                        self.members[index].global_blacklisted = global_black;
                                     }
+                                    self.note(result);
                                 }
                                 ui.end_row();
                             }
