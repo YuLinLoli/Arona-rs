@@ -1,14 +1,21 @@
 //! 用另一套参数/环境变量重新拉起自身进程。
 //!
-//! 有两处需要「换个姿势再来一次」，都走这里：
-//! - [`crate::runtime::softgl`]：所有渲染后端都失败后，改成软件 OpenGL(llvmpipe) 再启动一次；
-//! - [`crate::gui`] 的看门狗：某个渲染后端**卡死**（eframe/wgpu 不返回错误也不出窗口）时，
-//!   换下一个后端另起一个进程。
-//!
 //! 用普通 `Command` 拉起：子进程直接继承当前进程的令牌（已经提权的仍是管理员），
 //! 不会再次弹 UAC，也不用担心 `ShellExecuteW("runas")` 在某些环境下的怪行为。
 
 use std::process::Command;
+
+/// 插件升级成功或自动回滚后，为旧核心释放文件和监听端口留出时间。
+pub(crate) fn restart_after_upgrade(args: &[String]) -> Result<(), String> {
+    spawn_self(
+        args,
+        &[],
+        &[("ARONA_START_DELAY_MS", "1500")],
+        &["ARONA_GUI_GUARDED"],
+        &[],
+        &["--gui-attempt=", "--gui-handoff="],
+    )
+}
 
 /// 重新拉起自身（返回 Ok 表示新进程已启动，调用方应尽快结束自己）。
 ///
@@ -30,7 +37,7 @@ pub fn spawn_self(
         .map(|_| ())
 }
 
-/// 同 [`spawn_self`]，但交回子进程句柄：GUI 崩溃看门狗要等它的退出码才能决定下一步。
+/// 同 [`spawn_self`]，但交回子进程句柄，供调用方等待退出码。
 pub fn spawn_self_child(
     args: &[String],
     extra: &[String],

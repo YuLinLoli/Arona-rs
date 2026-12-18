@@ -23,6 +23,7 @@ use std::time::SystemTime;
 
 /// 某个插件配置文件的状态
 struct PluginFile {
+    error: Option<String>,
     path: PathBuf,
     /// 顶层键 -> 原样 YAML 片段（框架不理解内容，交回插件渲染）
     sections: BTreeMap<String, Value>,
@@ -61,15 +62,79 @@ impl ConfigStore {
         self.files.read().unwrap().keys().cloned().collect()
     }
 
+    pub fn load_error(&self, plugin: &str) -> Option<String> {
+        self.files.read().unwrap().get(plugin)?.error.clone()
+    }
+
+    pub(super) fn migrate_sections(&self, original: &str) -> Result<(), String> {
+        let source: BTreeMap<String, Value> =
+            serde_yaml::from_str(original).map_err(|err| err.to_string())?;
+        let mut by_owner = BTreeMap::<String, BTreeMap<String, Value>>::new();
+        for (key, value) in source {
+            if let Some(owner) = self.sections.owner(&key) {
+                by_owner.entry(owner).or_default().insert(key, value);
+            }
+        }
+        let mut files = self.files.write().unwrap();
+        for (plugin, entries) in by_owner {
+            let path = self.config_file(&plugin);
+            let mut values: BTreeMap<String, Value> = match read_text(&path) {
+                Ok(text) => serde_yaml::from_str(&text)
+                    .map_err(|err| format!("{} 解析失败：{err}", path.display()))?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+                Err(err) => return Err(err.to_string()),
+            };
+            let count = values.len();
+            for (key, value) in entries {
+                values.entry(key).or_insert(value);
+            }
+            if count == values.len() {
+                continue;
+            }
+            let text = serde_yaml::to_string(&values).map_err(|err| err.to_string())?;
+            super::save_yaml::<BTreeMap<String, Value>>(&path, &text)
+                .map_err(|err| err.to_string())?;
+            let saved: BTreeMap<String, Value> =
+                serde_yaml::from_str(&read_text(&path).map_err(|err| err.to_string())?)
+                    .map_err(|err| err.to_string())?;
+            if saved != values {
+                return Err(format!("{} 迁移校验失败", path.display()));
+            }
+            if let Some(file) = files.get_mut(&plugin) {
+                *file = parse(&self.sections, &plugin, &path)?;
+                file.last_modified = modified(&path);
+            }
+        }
+        Ok(())
+    }
+
     /// 接管框架 arona.yml 里的旧写法：安排进对应插件的配置文件
     pub fn absorb_legacy(&self, key: &str, value: Value, plugin: &str) {
-        self.pending
-            .write()
+        self.stage_pending(key, plugin, value.clone());
+        let can_merge = self
+            .files
+            .read()
             .unwrap()
-            .insert(key.to_string(), (plugin.to_string(), value));
-        // 热重载路径（文件已经加载过了）当场合并，不然这份旧写法要到下次启动才生效
-        if self.loaded_plugins().iter().any(|id| id == plugin) {
-            self.merge_pending(plugin);
+            .get(plugin)
+            .is_some_and(|file| file.error.is_none() && !file.sections.contains_key(key));
+        if !can_merge {
+            return;
+        }
+        if let Err(err) = self.edit_section(plugin, key, |current| {
+            if current.is_some() {
+                return Err(format!("插件配置区 {key} 已存在，保留现有值"));
+            }
+            Ok(value.clone())
+        }) {
+            crate::runtime::log::warning(err);
+            return;
+        }
+        let mut pending = self.pending.write().unwrap();
+        if pending
+            .get(key)
+            .is_some_and(|(owner, v)| owner == plugin && *v == value)
+        {
+            pending.remove(key);
         }
     }
 
@@ -80,11 +145,16 @@ impl ConfigStore {
         for plugin in self.sections.owners() {
             let path = self.config_file(&plugin);
             let existed = path.exists();
-            let mut file = parse(&self.sections, &plugin, &path).unwrap_or_else(|err| {
-                crate::runtime::log::warning(format!("{err}；本插件按默认配置继续"));
-                self.placeholder_file(&plugin)
-            });
-            let mut changed = self.merge_pending_into(&mut file, &plugin);
+            let mut file = match parse(&self.sections, &plugin, &path) {
+                Ok(file) => file,
+                Err(err) => {
+                    crate::runtime::log::warning(format!("{err}；本插件按默认配置继续"));
+                    let mut file = self.placeholder_file(&plugin);
+                    file.error = Some(err);
+                    file
+                }
+            };
+            let mut changed = file.error.is_none() && self.merge_pending_into(&mut file, &plugin);
             // 插件升级后新增的配置区：补上默认值写回，用户才会看见它带注释的模板
             let mut added: Vec<String> = Vec::new();
             for section in self.sections.sections_of(&plugin) {
@@ -95,7 +165,7 @@ impl ConfigStore {
                 }
             }
             changed = changed || !added.is_empty();
-            if changed || !existed {
+            if file.error.is_none() && (changed || !existed) {
                 if !existed {
                     crate::runtime::log::info(format!(
                         "已生成插件配置文件: {}（改完保存即热重载）",
@@ -108,7 +178,8 @@ impl ConfigStore {
                     ));
                 }
                 if let Err(err) = self.write_file(&plugin, &mut file) {
-                    crate::runtime::log::warning(err);
+                    crate::runtime::log::warning(&err);
+                    file.error = Some(err);
                 }
             }
             file.last_modified = modified(&path);
@@ -143,23 +214,49 @@ impl ConfigStore {
 
     /// 按 (插件, 键) 写回：写进 `config/<插件>/arona.yml` 并回调该插件
     pub fn set_plugin_section(&self, plugin: &str, key: &str, value: Value) -> Result<(), String> {
+        self.edit_section(plugin, key, |_| Ok(value))
+    }
+
+    pub(crate) fn edit_section(
+        &self,
+        plugin: &str,
+        key: &str,
+        edit: impl FnOnce(Option<&Value>) -> Result<Value, String>,
+    ) -> Result<(), String> {
+        let (sections, stamp) = {
+            let guard = self.files.read().unwrap();
+            let file = guard
+                .get(plugin)
+                .ok_or_else(|| format!("插件 {plugin} 的配置文件尚未加载"))?;
+            if let Some(err) = &file.error {
+                return Err(err.clone());
+            }
+            if file.last_modified != modified(&file.path) {
+                return Err("配置已被外部修改，请等待刷新后重试".into());
+            }
+            (file.sections.clone(), file.last_modified)
+        };
+        let value = edit(sections.get(key))?;
+        let meta = self.plugins.find(plugin).map(|p| p.meta().clone());
+        let text = template(&self.sections, meta.as_ref(), plugin, |name| {
+            if name == key {
+                Some(&value)
+            } else {
+                sections.get(name)
+            }
+        });
         {
             let mut guard = self.files.write().unwrap();
-            let file = guard
-                .get_mut(plugin)
-                .ok_or_else(|| format!("插件 {plugin} 的配置文件尚未加载"))?;
-            let previous = file.sections.insert(key.to_string(), value);
-            if let Err(err) = self.write_file(plugin, file) {
-                match previous {
-                    Some(previous) => {
-                        file.sections.insert(key.to_string(), previous);
-                    }
-                    None => {
-                        file.sections.remove(key);
-                    }
-                }
-                return Err(err);
+            let file = guard.get_mut(plugin).ok_or("插件配置已卸载")?;
+            if file.error.is_some()
+                || file.last_modified != stamp
+                || modified(&file.path) != stamp
+                || file.sections != sections
+            {
+                return Err("配置已变更，请刷新后重试".into());
             }
+            Self::persist_file(file, &text)?;
+            file.sections.insert(key.to_string(), value);
         }
         self.plugins.notify_config_reloaded(Some(plugin));
         Ok(())
@@ -185,27 +282,41 @@ impl ConfigStore {
         for (plugin, path, last) in snapshot {
             let current = modified(&path);
             if current.is_some() && current != last {
-                self.reload(&plugin);
+                self.reload_if_changed(&plugin, Some(last));
             }
         }
     }
 
     /// 重新加载某插件的配置文件；失败只记日志、保留当前配置
     pub fn reload(&self, plugin: &str) {
+        self.reload_if_changed(plugin, None);
+    }
+
+    fn reload_if_changed(&self, plugin: &str, expected: Option<Option<SystemTime>>) {
         let path = self.config_file(plugin);
+        let mut files = self.files.write().unwrap();
+        if expected
+            .is_some_and(|last| files.get(plugin).and_then(|file| file.last_modified) != last)
+        {
+            return;
+        }
+        let stamp = modified(&path);
         match parse(&self.sections, plugin, &path) {
             Ok(mut file) => {
-                file.last_modified = modified(&path);
-                self.files.write().unwrap().insert(plugin.to_string(), file);
+                file.last_modified = stamp;
+                files.insert(plugin.to_string(), file);
                 crate::runtime::log::info(format!("插件配置已重载: {}", path.display()));
             }
             Err(err) => {
                 crate::runtime::log::warning(format!("{err}；保留当前插件配置"));
-                if let Some(file) = self.files.write().unwrap().get_mut(plugin) {
-                    file.last_modified = modified(&path);
+                if let Some(file) = files.get_mut(plugin) {
+                    file.last_modified = stamp;
+                    file.error = Some(err);
                 }
+                return;
             }
         }
+        drop(files);
         self.plugins.notify_config_reloaded(Some(plugin));
     }
 
@@ -229,22 +340,17 @@ impl ConfigStore {
         changed
     }
 
-    /// 接管到的旧写法合并进已加载的插件文件并落盘
-    fn merge_pending(&self, plugin: &str) {
-        let mut guard = self.files.write().unwrap();
-        let Some(file) = guard.get_mut(plugin) else {
-            return;
-        };
-        if self.merge_pending_into(file, plugin) {
-            let _ = self.write_file(plugin, file);
-        }
-    }
-
     /// 渲染并写出插件配置文件（顺带刷新 mtime，让文件监听忽略这次自写）
     fn write_file(&self, plugin: &str, file: &mut PluginFile) -> Result<(), String> {
         let meta = self.plugins.find(plugin).map(|p| p.meta().clone());
-        let text = template(&self.sections, meta.as_ref(), plugin, &file.sections);
-        std::fs::write(&file.path, text)
+        let text = template(&self.sections, meta.as_ref(), plugin, |key| {
+            file.sections.get(key)
+        });
+        Self::persist_file(file, &text)
+    }
+
+    fn persist_file(file: &mut PluginFile, text: &str) -> Result<(), String> {
+        super::save_yaml::<BTreeMap<String, Value>>(&file.path, text)
             .map_err(|err| format!("写入 {} 失败: {err}", file.path.display()))?;
         file.last_modified = modified(&file.path);
         Ok(())
@@ -284,6 +390,7 @@ impl ConfigStore {
     /// 一个还没加载过的空文件对象（解析失败的降级路径、测试用）
     fn placeholder_file(&self, plugin: &str) -> PluginFile {
         PluginFile {
+            error: None,
             path: self.config_file(plugin),
             sections: BTreeMap::new(),
             last_modified: None,
@@ -296,6 +403,7 @@ impl ConfigStore {
         self.files.write().unwrap().insert(
             plugin.to_string(),
             PluginFile {
+                error: None,
                 path,
                 sections,
                 last_modified: None,
@@ -311,6 +419,9 @@ fn parse(registry: &SectionRegistry, plugin: &str, path: &Path) -> Result<Plugin
         let text = read_text(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
         match serde_yaml::from_str::<Value>(&text) {
             Ok(value) => {
+                if !value.is_mapping() && !text.trim().is_empty() {
+                    return Err(format!("{} 的顶层应为 YAML 映射", path.display()));
+                }
                 let registered = registry
                     .sections_of(plugin)
                     .into_iter()
@@ -357,6 +468,7 @@ fn parse(registry: &SectionRegistry, plugin: &str, path: &Path) -> Result<Plugin
         }
     }
     Ok(PluginFile {
+        error: None,
         path: path.to_path_buf(),
         sections,
         last_modified: None,
@@ -376,20 +488,22 @@ fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 /// 生成插件配置文件的完整文本（带注释模板）
-fn template(
+fn template<'a>(
     registry: &SectionRegistry,
     meta: Option<&crate::plugin::description::PluginMeta>,
     plugin: &str,
-    sections: &BTreeMap<String, Value>,
+    lookup: impl Fn(&str) -> Option<&'a Value>,
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "# ==================== 插件配置: {} ====================\n",
         meta.map(|m| m.name).unwrap_or(plugin)
     ));
-    if let Some(meta) = &meta {
-        if !meta.description.is_empty() {
-            out.push_str(&format!("# {}\n", meta.description));
+    if let Some(meta) = &meta
+        && !meta.description.is_empty()
+    {
+        for line in meta.description.lines() {
+            out.push_str(&format!("# {line}\n"));
         }
     }
     out.push_str(&format!("# 插件 id: {plugin}\n"));
@@ -404,11 +518,11 @@ fn template(
         if index > 0 {
             out.push('\n');
         }
-        let value = sections
-            .get(section.key())
-            .cloned()
-            .unwrap_or_else(|| section.default_value());
-        out.push_str(&section.render(&value));
+        let rendered = match lookup(section.key()) {
+            Some(value) => section.render(value),
+            None => section.render(&section.default_value()),
+        };
+        out.push_str(&rendered);
     }
     out
 }
@@ -670,9 +784,14 @@ impl<T: arona::PluginConfig> ConfigEntry<T> {
 
     /// 读—改—写（mirai 的 `configManager[key] = value` 语义）
     pub fn update(&self, edit: impl FnOnce(&mut T)) -> Result<(), String> {
-        let mut current = self.get();
-        edit(&mut current);
-        self.set(&current)
+        self.store.edit_section(&self.plugin, &self.key, |current| {
+            let mut value = match current {
+                Some(raw) => serde_yaml::from_value(raw.clone()).map_err(|err| err.to_string())?,
+                None => T::default(),
+            };
+            edit(&mut value);
+            serde_yaml::to_value(value).map_err(|err| err.to_string())
+        })
     }
 }
 
@@ -726,6 +845,74 @@ mod tests {
         (sections, store)
     }
 
+    #[test]
+    fn nested_config_edits_do_not_deadlock_or_overwrite_the_inner_write() {
+        let plugin = "demo_nested_edits";
+        let (_, store) = demo_store(plugin);
+        store.init();
+        let result = store.edit_section(plugin, "demo", |before| {
+            assert_eq!(store.value_of(plugin, "demo").as_ref(), before);
+            store.set_section("demo", serde_yaml::from_str("hour: 17").unwrap())?;
+            Ok(serde_yaml::from_str("hour: 19").unwrap())
+        });
+        assert!(result.is_err());
+        store.reload(plugin);
+        assert_eq!(store.value_of(plugin, "demo").unwrap()["hour"], 17);
+        std::fs::remove_file(store.config_file(plugin)).unwrap();
+    }
+
+    #[test]
+    fn invalid_yaml_stays_on_disk_until_editor_repairs_it() {
+        let plugin = "demo_invalid_yaml";
+        let (_, store) = demo_store(plugin);
+        let path = store.config_file(plugin);
+        let invalid = "demo: [unterminated";
+        std::fs::write(&path, invalid).unwrap();
+        store.init();
+        assert!(store.load_error(plugin).is_some());
+        assert!(
+            store
+                .set_plugin_section(plugin, "demo", Value::Null)
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        std::fs::write(&path, "demo: {hour: 19}\n").unwrap();
+        store.reload(plugin);
+        assert!(store.load_error(plugin).is_none());
+        assert_eq!(store.value_of(plugin, "demo").unwrap()["hour"], 19);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn smoke_failed_migration_preserves_source_and_can_retry() {
+        let plugin = "demo_migration_retry";
+        let host = Framework::new();
+        host.sections().register(plugin, Arc::new(DemoSection));
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("arona.yml");
+        let target = host.configs().config_file(plugin);
+        let original = "groups: [11]\ndemo: {hour: 14}\n";
+        std::fs::write(&source, original).unwrap();
+        std::fs::write(&target, "demo: [").unwrap();
+        assert!(arona::load_in(&host, &source).is_err());
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+        host.settings().init(source.clone()).unwrap();
+        assert!(host.gating().group_authorized(Some(11)));
+        assert!(!host.gating().group_authorized(Some(12)));
+        assert!(host.settings().set_group_enabled(12, true).is_err());
+        std::fs::remove_file(&target).unwrap();
+        host.settings().reload();
+        host.settings().set_group_enabled(12, true).unwrap();
+        let saved: Value = serde_yaml::from_str(&read_text(&target).unwrap()).unwrap();
+        assert_eq!(saved["demo"]["hour"], 14);
+        assert!(!read_text(&source).unwrap().contains("demo:"));
+        assert_eq!(
+            read_text(&dir.path().join("arona.yml.migration.bak")).unwrap(),
+            original
+        );
+        std::fs::remove_file(target).unwrap();
+    }
+
     /// 模板生成：文件不存在时按登记顺序写出带注释片段，且只认自己那几个键
     #[test]
     fn generates_template_and_ignores_foreign_keys() {
@@ -750,7 +937,9 @@ mod tests {
         assert!(!file.sections.contains_key("unknown_key"));
 
         let meta = store.plugins.find(PLUGIN).map(|p| p.meta().clone());
-        let text = template(&sections, meta.as_ref(), PLUGIN, &file.sections);
+        let text = template(&sections, meta.as_ref(), PLUGIN, |key| {
+            file.sections.get(key)
+        });
         assert!(
             text.contains("demo:\n  hour: 21"),
             "模板应保留用户改过的值: {text}"

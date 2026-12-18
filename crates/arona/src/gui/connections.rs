@@ -1,46 +1,58 @@
 use super::style::{card_row, error_color, section_title};
-use super::{AronaGui, Msg};
+use super::{AronaGui, Request};
 use crate::admin;
-use crate::config::onebot::{ConnectionType, OneBotConfig};
-use crate::runtime::paths;
+use crate::config::onebot::ConnectionType;
 use eframe::egui;
 
 impl AronaGui {
     pub(super) fn load_onebot(&mut self) {
-        match admin::load_onebot_config() {
-            Ok(config) => {
-                self.onebot = Some(config);
-                self.onebot_error = None;
-            }
-            Err(err) => self.onebot_error = Some(err),
+        if !self.loading_onebot {
+            self.loading_onebot = self.send(Request::ReadOneBot);
         }
     }
 
-    fn save_onebot(&mut self, ctx: &egui::Context) {
+    fn save_onebot(&mut self) {
         let Some(config) = self.onebot.clone() else {
             return;
         };
-        self.spawn(
-            ctx,
-            async move { Msg::Note(admin::save_and_reload(&config)) },
-        );
+        self.saving_onebot = self.send(Request::SaveOneBot(config));
     }
 
-    pub(super) fn connections(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    pub(super) fn connections(&mut self, ui: &mut egui::Ui) {
         let dark = ui.visuals().dark_mode;
-        ui.horizontal(|ui| {
+        if self.loading_onebot || self.saving_onebot || self.saving_direct {
+            ui.disable();
+        }
+        ui.horizontal_wrapped(|ui| {
             if ui.button("读取 onebot.yml").clicked() {
                 self.load_onebot();
             }
-            if ui.button("保存并热重载").clicked() {
-                self.save_onebot(ctx);
+            if ui
+                .add_enabled(
+                    self.onebot.is_some(),
+                    egui::Button::new(
+                        egui::RichText::new("保存并热重载").color(egui::Color32::WHITE),
+                    )
+                    .fill(egui::Color32::from_rgb(47, 105, 210)),
+                )
+                .clicked()
+            {
+                self.save_onebot();
             }
-            ui.weak("保存后立即重启全部 WebSocket / HTTP 连接（热更新，无需重启程序）");
+            ui.weak(if self.loading_onebot {
+                "正在读取连接配置…"
+            } else if self.saving_onebot {
+                "正在重载连接…"
+            } else if self.onebot != self.saved_onebot {
+                "有未保存的改动"
+            } else {
+                "保存后重新连接 OneBot，机器人核心保持运行。"
+            });
         });
         if let Some(err) = self.onebot_error.clone() {
             ui.colored_label(error_color(dark), err);
         }
-        let Some(config) = self.onebot.clone() else {
+        let Some(config) = self.onebot.as_ref() else {
             self.empty_state(
                 ui,
                 "还没有读取配置",
@@ -48,6 +60,8 @@ impl AronaGui {
             );
             return;
         };
+        let list = admin::connection_list(config);
+        let mut direct_file = config.send_image_as_file;
         ui.add_space(6.0);
         card_row(ui, dark, |ui| {
             section_title(ui, "连接列表");
@@ -60,13 +74,13 @@ impl AronaGui {
                 .selectable(false),
             );
             ui.add_space(4.0);
-            let list = admin::connection_list(&config);
             let mut toggle: Option<(String, bool)> = None;
             let mut remove: Option<String> = None;
             let mut focus: Option<String> = None;
             if list.is_empty() {
                 ui.weak("还没有任何连接，用下方「添加连接」新建一个。");
             }
+            let width = ui.available_width();
             egui::Grid::new("connection_grid")
                 .num_columns(6)
                 .striped(true)
@@ -80,9 +94,17 @@ impl AronaGui {
                     ui.strong("删除");
                     ui.end_row();
                     for info in &list {
-                        ui.label(&info.key);
-                        ui.label(format!("{} ({})", info.type_name, info.type_key));
-                        ui.label(&info.address);
+                        ui.scope(|ui| {
+                            ui.set_max_width(width * 0.18);
+                            ui.add(egui::Label::new(&info.key).truncate())
+                                .on_hover_text(&info.key);
+                        });
+                        ui.label(&info.type_name).on_hover_text(&info.type_key);
+                        ui.scope(|ui| {
+                            ui.set_max_width(width * 0.33);
+                            ui.add(egui::Label::new(&info.address).truncate())
+                                .on_hover_text(&info.address);
+                        });
                         let mut enable = info.enable;
                         // 勾本身在小尺寸下几乎看不清，状态直接写成文字
                         let state_text = if enable { "已启用" } else { "未启用" };
@@ -98,12 +120,11 @@ impl AronaGui {
                         ui.end_row();
                     }
                 });
-            if let Some((key, enable)) = toggle {
-                if let Some(config) = self.onebot.as_mut() {
-                    if let Some(conn) = config.connections.get_mut(&key) {
-                        conn.enable = enable;
-                    }
-                }
+            if let Some((key, enable)) = toggle
+                && let Some(config) = self.onebot.as_mut()
+                && let Some(conn) = config.connections.get_mut(&key)
+            {
+                conn.enable = enable;
             }
             if let Some(key) = remove {
                 if let Some(config) = self.onebot.as_mut() {
@@ -131,12 +152,12 @@ impl AronaGui {
                             );
                         }
                     });
-                if ui.button("添加").clicked() {
-                    if let Some(config) = self.onebot.as_mut() {
-                        let key = admin::add_connection(config, self.new_type);
-                        self.expanded = Some(key.clone());
-                        self.note(Ok(format!("已添加连接 {key}，点「保存并热重载」生效")));
-                    }
+                if ui.button("添加").clicked()
+                    && let Some(config) = self.onebot.as_mut()
+                {
+                    let key = admin::add_connection(config, self.new_type);
+                    self.expanded = Some(key.clone());
+                    self.note(Ok(format!("已添加连接 {key}，点「保存并热重载」生效")));
                 }
             });
         });
@@ -154,7 +175,6 @@ impl AronaGui {
             );
             ui.add_space(4.0);
             // 显示值取当前读到的 onebot.yml（与页面其它控件一致，点「读取 onebot.yml」后同步刷新）
-            let mut direct_file = config.send_image_as_file;
             if ui
                 .checkbox(
                     &mut direct_file,
@@ -162,11 +182,7 @@ impl AronaGui {
                 )
                 .changed()
             {
-                // 同步到内存副本，否则之后点「保存并热重载」会用旧值把这次改动覆盖回去
-                if let Some(config) = self.onebot.as_mut() {
-                    config.send_image_as_file = direct_file;
-                }
-                self.note(admin::set_send_image_as_file(direct_file));
+                self.saving_direct = self.send(Request::DirectImage(direct_file));
             }
             ui.weak("仅当 OneBot 实现(如 NapCat)与机器人同机部署、能访问相同磁盘时开启；跨机器/容器部署开启会导致图片发不出去");
         });
@@ -174,9 +190,17 @@ impl AronaGui {
         card_row(ui, dark, |ui| {
             section_title(ui, "编辑连接");
             ui.add_space(2.0);
-            let keys: Vec<String> = config.connections.keys().cloned().collect();
-            for key in keys {
-                let header = format!("{key} · {}", type_name(&config, &key));
+            let Some(config) = self.onebot.as_mut() else {
+                return;
+            };
+            for (key, conn) in &mut config.connections {
+                let resolved = conn.resolve_type(key).ok();
+                let header = format!(
+                    "{key} · {}",
+                    resolved
+                        .map(|kind| kind.display_name())
+                        .unwrap_or("未知类型")
+                );
                 let is_open = self.expanded.as_deref() == Some(key.as_str());
                 if is_open {
                     self.expanded = None;
@@ -186,85 +210,87 @@ impl AronaGui {
                     .default_open(false)
                     .open(is_open.then_some(true))
                     .show(ui, |ui| {
-                        if let Some(config) = self.onebot.as_mut() {
-                            if let Some(conn) = config.connections.get_mut(&key) {
-                                egui::Grid::new(format!("conn_edit_{key}"))
-                                    .num_columns(2)
-                                    .spacing([12.0, 6.0])
-                                    .show(ui, |ui| {
-                                        ui.label("连接类型");
-                                        let mut conn_type = conn
-                                            .resolve_type(&key)
-                                            .unwrap_or(ConnectionType::WebSocket);
-                                        egui::ComboBox::from_id_salt(format!("conn_type_{key}"))
-                                            .selected_text(conn_type.display_name())
-                                            .show_ui(ui, |ui| {
-                                                for candidate in ConnectionType::all() {
-                                                    ui.selectable_value(
-                                                        &mut conn_type,
-                                                        candidate,
-                                                        candidate.display_name(),
-                                                    );
-                                                }
-                                            });
-                                        conn.connection_type = conn_type.key().to_string();
-                                        ui.end_row();
-
-                                        ui.label("启用");
-                                        ui.checkbox(&mut conn.enable, "");
-                                        ui.end_row();
-
-                                        ui.label("host（反向监听地址）");
-                                        ui.text_edit_singleline(&mut conn.host);
-                                        ui.end_row();
-
-                                        ui.label("port（反向监听端口）");
-                                        int_edit(
-                                            ui,
-                                            egui::Id::new(("conn_port", key.as_str())),
-                                            &mut conn.port,
-                                            "1-65535",
-                                            140.0,
-                                            i64::from(u16::MAX),
-                                        );
-                                        ui.end_row();
-
-                                        ui.label("url（正向连接地址）");
-                                        ui.text_edit_singleline(&mut conn.url);
-                                        ui.end_row();
-
-                                        ui.label("path（反向路径）");
-                                        ui.text_edit_singleline(&mut conn.path);
-                                        ui.end_row();
-
-                                        ui.label("token");
-                                        ui.text_edit_singleline(&mut conn.token);
-                                        ui.end_row();
-
-                                        ui.label("心跳间隔(ms)");
-                                        int_edit(
-                                            ui,
-                                            egui::Id::new(("conn_heartbeat", key.as_str())),
-                                            &mut conn.heartbeat_interval,
-                                            "例如 30000",
-                                            140.0,
-                                            i64::MAX,
-                                        );
-                                        ui.end_row();
-
-                                        ui.label("重连间隔(ms)");
-                                        int_edit(
-                                            ui,
-                                            egui::Id::new(("conn_reconnect", key.as_str())),
-                                            &mut conn.reconnect_interval,
-                                            "例如 5000",
-                                            140.0,
-                                            i64::MAX,
-                                        );
-                                        ui.end_row();
+                        egui::Grid::new(format!("conn_edit_{key}"))
+                            .num_columns(2)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("连接类型");
+                                let mut conn_type = resolved;
+                                egui::ComboBox::from_id_salt(format!("conn_type_{key}"))
+                                    .selected_text(
+                                        conn_type
+                                            .map(|kind| kind.display_name())
+                                            .unwrap_or("未知类型"),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        for candidate in ConnectionType::all() {
+                                            ui.selectable_value(
+                                                &mut conn_type,
+                                                Some(candidate),
+                                                candidate.display_name(),
+                                            );
+                                        }
                                     });
-                            }
-                        }
+                                if conn_type != resolved
+                                    && let Some(kind) = conn_type
+                                {
+                                    conn.connection_type = kind.key().to_string();
+                                }
+                                ui.end_row();
+
+                                ui.label("启用");
+                                ui.checkbox(&mut conn.enable, "");
+                                ui.end_row();
+
+                                ui.label("host（反向监听地址）");
+                                ui.text_edit_singleline(&mut conn.host);
+                                ui.end_row();
+
+                                ui.label("port（反向监听端口）");
+                                int_edit(
+                                    ui,
+                                    egui::Id::new(("conn_port", key.as_str())),
+                                    &mut conn.port,
+                                    "1-65535",
+                                    140.0,
+                                    i64::from(u16::MAX),
+                                );
+                                ui.end_row();
+
+                                ui.label("url（正向连接地址）");
+                                ui.text_edit_singleline(&mut conn.url);
+                                ui.end_row();
+
+                                ui.label("path（反向路径）");
+                                ui.text_edit_singleline(&mut conn.path);
+                                ui.end_row();
+
+                                ui.label("token");
+                                ui.add(egui::TextEdit::singleline(&mut conn.token).password(true));
+                                ui.end_row();
+
+                                ui.label("心跳间隔(ms)");
+                                int_edit(
+                                    ui,
+                                    egui::Id::new(("conn_heartbeat", key.as_str())),
+                                    &mut conn.heartbeat_interval,
+                                    "例如 30000",
+                                    140.0,
+                                    i64::MAX,
+                                );
+                                ui.end_row();
+
+                                ui.label("重连间隔(ms)");
+                                int_edit(
+                                    ui,
+                                    egui::Id::new(("conn_reconnect", key.as_str())),
+                                    &mut conn.reconnect_interval,
+                                    "例如 5000",
+                                    140.0,
+                                    i64::MAX,
+                                );
+                                ui.end_row();
+                            });
                     });
             }
         });
@@ -292,18 +318,9 @@ impl AronaGui {
                         ui.end_row();
                     });
             }
-            ui.weak(format!("配置文件: {}", paths::onebot_file().display()));
+            ui.weak(format!("配置文件: {}", self.state.onebot_path.display()));
         });
     }
-}
-
-fn type_name(config: &OneBotConfig, key: &str) -> String {
-    config
-        .connections
-        .get(key)
-        .and_then(|conn| conn.resolve_type(key).ok())
-        .map(|conn_type| conn_type.display_name().to_string())
-        .unwrap_or_else(|| "未知类型".to_string())
 }
 
 /// 数值输入框支持的整数类型（端口 u16、心跳/重连毫秒 u64、QQ 号 i64）

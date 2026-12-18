@@ -84,6 +84,7 @@ pub fn request_admin(args: &[String]) -> bool {
 ///
 /// `set_var` 在 2024 edition 是 unsafe（可能与别的线程里的 `getenv` 抢），
 /// 这里只在启动早期、还没有工作线程读环境变量时调用，条件是安全的。
+#[cfg(windows)]
 fn mark_asked() {
     unsafe { std::env::set_var(ASKED_ENV, "1") };
 }

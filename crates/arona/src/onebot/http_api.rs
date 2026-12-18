@@ -8,11 +8,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
 pub struct HttpApiState {
+    stopped: AtomicBool,
     pub host: String,
     pub port: u16,
     pub path: String,
@@ -29,6 +31,7 @@ impl HttpApiServer {
     pub fn new(endpoint: &ConnectionConfig, core: Arc<ConnectionCore>) -> HttpApiServer {
         HttpApiServer {
             state: Arc::new(HttpApiState {
+                stopped: AtomicBool::new(false),
                 host: endpoint.host.clone(),
                 port: endpoint.port,
                 path: if endpoint.path.is_empty() {
@@ -45,6 +48,7 @@ impl HttpApiServer {
 
     pub fn start(&self) {
         let state = self.state.clone();
+        state.stopped.store(false, Ordering::Release);
         let mut task = self.task.lock().unwrap();
         *task = Some(tokio::spawn(async move {
             run_http_server(state).await;
@@ -52,11 +56,8 @@ impl HttpApiServer {
     }
 
     pub fn stop(&self) {
-        if let Ok(mut task) = self.task.lock() {
-            if let Some(handle) = task.take() {
-                handle.abort();
-            }
-        }
+        self.state.stopped.store(true, Ordering::Release);
+        super::connection::abort_task(&self.task);
     }
 }
 
@@ -76,6 +77,9 @@ async fn api_handler(
     State(state): State<Arc<HttpApiState>>,
     body: Bytes,
 ) -> Response {
+    if state.stopped.load(Ordering::Acquire) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if !authorized(&headers, &state.token) {
         return (
             StatusCode::UNAUTHORIZED,

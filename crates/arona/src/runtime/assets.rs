@@ -9,9 +9,9 @@
 //! - **路径**不用通道：[`crate::runtime::paths::root`] 就是工作目录，宿主那份框架代码与每个
 //!   dll 里那份算出来的是同一个路径，所以 [`cjk_font`] 是个普通函数；
 //! - **字节**必须走通道：每个 dll 静态链接自己那份 arona，各自 `fs::read` 一次就是各自一份
-//!   11 MB（三个出图插件 + 面板 = 四份）。所以进程里由宿主读一次、常驻一份，
-//!   经 [`crate::plugin::abi::HostBridge::fonts`] 把 `&'static [u8]` **借**给每个 dll，
-//!   面板那侧直接用同一份（`egui::FontData::from_static`，也不拷）。
+//!   11 MB。所以进程里由宿主读一次、常驻一份，
+//!   经 [`crate::plugin::abi::HostBridge::fonts`] 把 `&'static [u8]` **借**给每个 dll。
+//!   独立面板优先使用系统字体，必要时按路径加载随包常规字重。
 //!   借出去的是只读字节，所有权全在宿主——dll 那边 `FontArc::try_from_slice` 不复制、不接管，
 //!   dll 卸载了这些字节也还在（它自己不会去 free）。抬一次符号布局换掉 N 份重复的大块常驻。
 
@@ -105,8 +105,7 @@ pub(crate) extern "C" fn host_font_bytes(out: *mut FontBytes) {
 
 /// 随包字体的字节（常规, 可选粗体），与借给各 dll 的是**同一份**。
 ///
-/// 面板用它而不是 `fs::read`：`egui::FontData::from_static` 接受 `&'static [u8]` 且不复制，
-/// 于是宿主里也只有这一份。没有随包字体回 `None`，调用方退回系统字体目录。
+/// 没有随包字体回 `None`，调用方退回系统字体目录。
 pub fn cjk_font_bytes() -> Option<(&'static [u8], Option<&'static [u8]>)> {
     let borrowed = borrowed()?;
     Some((borrowed.regular, borrowed.bold))

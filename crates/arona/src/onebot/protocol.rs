@@ -838,31 +838,27 @@ mod tests {
     }
 
     #[test]
-    fn local_file_uri_encodes_windows_path() {
-        assert_eq!(
-            local_file_uri("C:\\Users\\cheng\\images\\a b.png"),
-            "file:///C:/Users/cheng/images/a%20b.png"
-        );
+    fn local_file_uri_handles_windows_and_unix_paths() {
+        for (path, expected) in [
+            (
+                r"C:\Users\cheng\images\a b.png",
+                "file:///C:/Users/cheng/images/a%20b.png",
+            ),
+            (
+                r"D:\arona\images\gacha-pool\日服\2980.webp",
+                "file:///D:/arona/images/gacha-pool/%E6%97%A5%E6%9C%8D/2980.webp",
+            ),
+            (
+                "/home/arona/images/1.png",
+                "file:///home/arona/images/1.png",
+            ),
+        ] {
+            assert_eq!(local_file_uri(path), expected, "{path}");
+        }
     }
 
     #[test]
-    fn local_file_uri_encodes_non_ascii() {
-        assert_eq!(
-            local_file_uri("D:\\arona\\images\\gacha-pool\\日服\\2980.webp"),
-            "file:///D:/arona/images/gacha-pool/%E6%97%A5%E6%9C%8D/2980.webp"
-        );
-    }
-
-    #[test]
-    fn local_file_uri_keeps_plain_unix_path() {
-        assert_eq!(
-            local_file_uri("/home/arona/images/1.png"),
-            "file:///home/arona/images/1.png"
-        );
-    }
-
-    #[test]
-    fn outbound_segments_map_to_onebot_v11_shapes() {
+    fn smoke_outbound_segments_map_to_onebot_v11_shapes() {
         assert_eq!(
             segment_to_json(&MessageSegment::At(123)),
             json!({ "type": "at", "data": { "qq": 123 } })
@@ -986,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn inbound_array_segments_are_parsed() {
+    fn smoke_inbound_array_segments_are_parsed() {
         let event = message_event(json!([
             { "type": "text", "data": { "text": "你好" } },
             { "type": "at", "data": { "qq": "all" } },

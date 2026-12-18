@@ -42,7 +42,7 @@ pub fn emoji_supported() -> bool {
     }
 }
 
-/// 不支持 emoji 时把文本中的 emoji 替换为 [emoji:码点]
+/// 不支持 emoji 时把文本中的 emoji 替换为 `[emoji:码点]`。
 pub fn sanitize(text: &str) -> String {
     if emoji_supported() || text.is_empty() {
         return text.to_string();

@@ -31,6 +31,7 @@ pub struct MissingDep {
 ///
 /// 只放**真正影响功能**的那几个。glibc 本身（`libc.so.6`）不在此列——它要是缺，
 /// 进程根本起不来，任何检查代码都没机会执行；能跑到这里就说明它在。
+#[cfg(target_os = "linux")]
 const WATCHED: &[(&str, &[&str])] = &[
     // 栈展开（panic 时打印回溯、以及 Rust 的 unwind 路径）要用它
     (
@@ -89,6 +90,7 @@ fn os_pretty_name() -> Option<String> {
 ///
 /// 判定口径是 `dlopen` 成功与否——这正是动态加载器真正在意的那件事，比比对文件是否存在
 /// 更准（文件在但 ABI 对不上时，`dlopen` 同样会失败）。
+#[cfg(target_os = "linux")]
 pub fn missing_deps() -> Vec<MissingDep> {
     WATCHED
         .iter()
@@ -100,11 +102,18 @@ pub fn missing_deps() -> Vec<MissingDep> {
         .collect()
 }
 
+/// 这些共享库只属于 Linux，Windows 启动时无需尝试加载它们。
+#[cfg(not(target_os = "linux"))]
+pub fn missing_deps() -> Vec<MissingDep> {
+    Vec::new()
+}
+
 /// 试加载一个共享库。能加载就说明依赖在位。
 ///
 /// 不显式调 `Library::close`：句柄随作用域结束被 drop，而 `Library` 的 Drop 本身就会
 /// unload，写不写那一行效果相同；`close` 在部分平台上还是 `unsafe`、在另一些平台上不是，
 /// 包一层 `unsafe` 反而会招来 `unused_unsafe` 警告。
+#[cfg(target_os = "linux")]
 fn can_load(library: &str) -> bool {
     // SAFETY: 只让动态加载器解析一个库名并立刻释放，不从里面取任何符号，
     // 因此不存在跨模块的生命周期问题
@@ -194,9 +203,16 @@ mod tests {
     }
 
     /// 明确不存在的东西必须被判为加载失败（否则探测等于永远返回「都挺好」）
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_library_that_cannot_exist_fails_to_load() {
         assert!(!can_load("libarona-does-not-exist-0.0.so"));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn skips_linux_library_checks_on_other_platforms() {
+        assert!(missing_deps().is_empty());
     }
 
     #[test]

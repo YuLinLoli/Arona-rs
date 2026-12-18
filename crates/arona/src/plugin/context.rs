@@ -234,7 +234,7 @@ impl PluginContext {
     }
 
     /// 订阅并绑到本插件的某个分群功能开关上（`feature` 是 install 阶段
-    /// [`Self::feature`] 登记的 key）：该群关掉这个功能时，这条钩子在群里不再投递，
+    /// [`PluginRegistrar::feature`] 登记的 key）。该群关掉这个功能时，这条钩子在群里不再投递，
     /// 和同名命令一起消失——不留"功能显示已关闭、统计钩子还在收所有消息"的尾巴。
     pub fn listen_feature(
         &self,

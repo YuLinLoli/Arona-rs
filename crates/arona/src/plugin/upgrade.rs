@@ -1,4 +1,4 @@
-//! 校验待安装的插件，暂存并替换动态库，然后请求 GUI 正常退出并重启。
+//! 校验待安装的插件，暂存并替换动态库，然后请求核心正常退出并重启。
 
 use crate::plugin::{dynamic, manager::PluginManager};
 use std::ffi::OsStr;
@@ -6,14 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::TempPath;
+mod recovery;
+pub(crate) use recovery::Trial;
+pub(super) use recovery::pending;
 
 /// 「收尾后重启」标记。
-///
-/// 升级只做「换文件」，真正拉起新进程得等 GUI 主循环正常收尾之后（机器人、连接、
-/// 调试口都先关干净，新进程才不会撞端口）。标记放在这里而不是 GUI 的重启模块：
-/// `runtime::relaunch` 只在带窗口的构建里编译，而升级功能本身（换文件、校验）
-/// 在无窗口的构建里也要能编——之前把标记挂在那边，Linux 的 `--no-default-features`
-/// 构建就直接编不过。
 static RESTART: AtomicBool = AtomicBool::new(false);
 
 /// 请求「收尾后重启」（升级插件用）
@@ -21,7 +18,7 @@ pub fn request_restart() {
     RESTART.store(true, Ordering::SeqCst);
 }
 
-/// 是否挂着重启请求（GUI 收尾时查这个）
+/// 核心在托盘事件循环和关闭流程中检查重启请求。
 pub fn restart_requested() -> bool {
     RESTART.load(Ordering::SeqCst)
 }
@@ -52,6 +49,9 @@ fn change_plugin(upgrade: Option<&str>, source: &Path) -> Result<(), String> {
     }
     let name = source.file_name().ok_or("无法读取插件文件名")?;
     let root = crate::runtime::paths::plugins_dir();
+    if recovery::pending(&root) {
+        return Err("上次升级尚未完成验证，请重启后再试".into());
+    }
     // 检查的字节就是之后发布的字节。暂存文件的扩展名不会被 discover 扫到。
     let stage = tempfile::Builder::new()
         .suffix(".pending")
@@ -100,14 +100,15 @@ fn replace_installed(
     {
         return Err("多个已加载插件共用此目录，请先将插件分目录存放".into());
     }
-    let backup = replace_library(old, &target, stage)?;
+    let trial = Trial::prepare(root, id, old, &target)?;
+    if let Err(err) = replace_library(old, &target, stage) {
+        if old.is_file() && !trial.backup().exists() {
+            trial.clear()?;
+        }
+        return Err(err);
+    }
     if plugin.state().is_running() {
         manager.disable(&plugin);
-    }
-    if flat {
-        let _ = std::fs::remove_file(&backup);
-    } else {
-        wipe_plugin_dir_except(&target, root);
     }
     Ok(())
 }
@@ -140,10 +141,14 @@ fn install_new(id: &str, name: &OsStr, stage: TempPath, root: &Path) -> Result<(
     Ok(())
 }
 
-fn replace_library(old: &Path, target: &Path, stage: TempPath) -> Result<PathBuf, String> {
+fn backup_path(old: &Path) -> PathBuf {
     let mut name = old.as_os_str().to_owned();
     name.push(".bak");
-    let backup = PathBuf::from(name);
+    PathBuf::from(name)
+}
+
+fn replace_library(old: &Path, target: &Path, stage: TempPath) -> Result<PathBuf, String> {
+    let backup = backup_path(old);
     if backup.try_exists().map_err(|err| err.to_string())? {
         return Err(format!("上次升级的备份仍在 {}", backup.display()));
     }
@@ -160,90 +165,9 @@ fn replace_library(old: &Path, target: &Path, stage: TempPath) -> Result<PathBuf
     Ok(backup)
 }
 
-/// 只清理插件独占的子目录，根目录的备份由调用方按旧库的确切路径处理。
-fn wipe_plugin_dir_except(keep: &Path, plugins_root: &Path) {
-    let Some(dir) = keep.parent() else { return };
-    let Ok(root) = plugins_root.canonicalize() else {
-        return;
-    };
-    let Some(name) = dir.file_name() else { return };
-    if dir.parent() != Some(plugins_root)
-        || dir.canonicalize().ok().as_deref() != Some(&root.join(name))
-    {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path == *keep {
-            continue;
-        }
-        let result = if path.is_dir() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
-        if let Err(err) = result {
-            crate::runtime::log::info(format!(
-                "清理旧文件失败（留给下次启动清理）：{} —— {err}",
-                path.display()
-            ));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 子目录布局：`plugins/<id>/` 里的老版本、.bak、资源文件全清，只留新 dll。
-    #[test]
-    fn subdir_wipe_keeps_only_the_chosen_file() {
-        let root = std::env::temp_dir().join(format!("arona-wipe-sub-{}", std::process::id()));
-        let dir = root.join("myplugin");
-        std::fs::create_dir_all(&dir).unwrap();
-        let keep = dir.join("myplugin.dll");
-        std::fs::write(&keep, b"new").unwrap();
-        std::fs::write(dir.join("myplugin-0.1.6.dll"), b"old").unwrap();
-        std::fs::write(dir.join("myplugin.dll.bak"), b"old").unwrap();
-        std::fs::write(dir.join("banner.png"), b"res").unwrap();
-        std::fs::create_dir_all(dir.join("lang")).unwrap();
-
-        wipe_plugin_dir_except(&keep, &root);
-
-        let left: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            left,
-            vec!["myplugin.dll".to_string()],
-            "只该留新 dll：{left:?}"
-        );
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// 专用目录清理不处理根目录，连 .bak 也留给调用方按确切路径处理。
-    #[test]
-    fn flat_wipe_leaves_shared_root_alone() {
-        let root = std::env::temp_dir().join(format!("arona-wipe-flat-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let keep = root.join("myplugin.dll");
-        std::fs::write(&keep, b"new").unwrap();
-        std::fs::write(root.join("myplugin.dll.bak"), b"old").unwrap();
-        std::fs::write(root.join("neighbor.dll"), b"other").unwrap();
-        std::fs::create_dir_all(root.join("otherplugin")).unwrap();
-
-        wipe_plugin_dir_except(&keep, &root);
-
-        assert!(keep.is_file());
-        assert!(root.join("myplugin.dll.bak").exists());
-        assert!(root.join("neighbor.dll").is_file(), "邻居插件不能动");
-        assert!(root.join("otherplugin").is_dir(), "邻居子目录不能动");
-        std::fs::remove_dir_all(&root).unwrap();
-    }
 
     #[test]
     fn failed_replacement_preserves_both_existing_files() {

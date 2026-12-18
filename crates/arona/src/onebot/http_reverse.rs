@@ -7,7 +7,7 @@ use crate::runtime::log;
 use crate::runtime::message::BoxFuture;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::task::JoinHandle;
 
 pub struct HttpReverseState {
@@ -44,14 +44,20 @@ pub struct HttpReverseProxy {
     pub state: Arc<HttpReverseState>,
 }
 
-fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+fn client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
 }
 
 async fn post(state: &Arc<HttpReverseState>, payload: &str) -> Option<OneBotActionResponse> {
+    if state.stopped.load(Ordering::Acquire) {
+        return None;
+    }
     let mut request = client()
         .post(&state.url)
         .header("Content-Type", "application/json; charset=utf-8");
@@ -98,6 +104,17 @@ impl OneBotConnection for HttpReverseProxy {
 }
 
 impl OneBotConnection for HttpReverseConnection {
+    fn status(&self) -> super::connection::ConnectionStatus {
+        use super::connection::ConnectionStatus;
+        if self.state.stopped.load(Ordering::Acquire) {
+            ConnectionStatus::Stopped
+        } else if self.state.online.load(Ordering::Acquire) {
+            ConnectionStatus::Online
+        } else {
+            ConnectionStatus::Connecting
+        }
+    }
+
     fn id(&self) -> u64 {
         self.state.id
     }
@@ -125,7 +142,6 @@ impl OneBotConnection for HttpReverseConnection {
             let heartbeat_ms = state.heartbeat_interval_ms.max(1000);
             let mut interval =
                 tokio::time::interval(std::time::Duration::from_millis(heartbeat_ms));
-            interval.tick().await;
             while !state.stopped.load(Ordering::SeqCst) {
                 interval.tick().await;
                 let params = json!({ "status": true, "good": true });
@@ -151,10 +167,10 @@ impl OneBotConnection for HttpReverseConnection {
 
     fn stop(&self) {
         self.state.stopped.store(true, Ordering::SeqCst);
-        if let Ok(mut task) = self.task.lock() {
-            if let Some(handle) = task.take() {
-                handle.abort();
-            }
-        }
+        super::connection::abort_task(&self.task);
+    }
+
+    fn wait_stopped(&self) -> BoxFuture<'_, ()> {
+        Box::pin(super::connection::wait_task(&self.task))
     }
 }

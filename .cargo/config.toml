@@ -17,6 +17,9 @@
 # 若需在别名后追加参数, 直接写在其后即可, 例如: cargo build-release --verbose
 
 [alias]
+unit = "test --locked --quiet -p arona-rs --lib"
+smoke = "unit smoke_"
+
 # 发布构建（产物 arona-rs[.exe]）
 build-release = "build --release -p arona-host"
 # 发布构建 + 整理产物: target/release/arona-rs[.exe]（主程序不带版本号, 最终交付推荐）

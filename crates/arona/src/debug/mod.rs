@@ -130,6 +130,9 @@ pub struct Process {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Connection {
+    pub states: Vec<crate::onebot::connection::ConnectionStatus>,
+    pub ws_pending_frames: usize,
+    pub ws_pending_bytes: usize,
     pub online: bool,
     pub self_id: i64,
     pub nickname: String,
@@ -209,6 +212,8 @@ pub struct ViewRow {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Config {
+    pub group_mode: crate::config::arona::GroupMode,
+    pub blocked_groups: Vec<i64>,
     /// 允许响应的群（空 = 全部）
     pub groups: Vec<i64>,
     pub managers: Vec<i64>,
@@ -363,21 +368,24 @@ fn collect_process(_framework: &Framework) -> Process {
 }
 
 fn collect_connection(framework: &Framework) -> Connection {
-    let bot = crate::bot::Bot::of(&framework_instance(framework));
+    let outlet = framework.onebot();
+    let (ws_pending_frames, ws_pending_bytes) = crate::onebot::ws_queue::usage();
     Connection {
-        online: bot.is_online(),
-        self_id: bot.self_id(),
-        nickname: bot.nickname(),
+        states: outlet
+            .registry()
+            .into_iter()
+            .flat_map(|registry| registry.all())
+            .map(|connection| connection.status())
+            .collect(),
+        ws_pending_frames,
+        ws_pending_bytes,
+        online: outlet.is_online(),
+        self_id: outlet.self_id(),
+        nickname: outlet
+            .application()
+            .map(|app| app.config().nickname)
+            .unwrap_or_default(),
     }
-}
-
-/// `Bot::of` 要的是 `&Arc<Framework>`；快照只拿到 `&Framework`，这里换一份出来。
-///
-/// 进程默认实例那条路是零成本的（`global_arc` 只 clone 一次 Arc）；非默认实例
-/// （测试里手工搭的那种）借不到 Arc，只能退回默认实例——连接状态本来就跟着默认实例走，
-/// 这个退化不影响结论。
-fn framework_instance(_framework: &Framework) -> std::sync::Arc<Framework> {
-    Framework::global_arc()
 }
 
 fn collect_plugins(framework: &Framework) -> Vec<Plugin> {
@@ -479,6 +487,8 @@ fn collect_config(framework: &Framework) -> Config {
     let settings = framework.settings();
     let conf = settings.config();
     Config {
+        group_mode: conf.mode(),
+        blocked_groups: conf.blocked_groups.clone(),
         groups: conf.groups.clone(),
         managers: conf.managers.clone(),
         global_blacklist: conf.global_blacklist.len(),
@@ -620,22 +630,13 @@ pub fn save_settings(settings: &Settings) -> Result<(), String> {
 }
 
 fn save_settings_to(path: &Path, settings: &Settings) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| format!("建配置目录失败: {err}"))?;
-    }
     let yaml = serde_yaml::to_string(settings).map_err(|err| err.to_string())?;
     let text = format!(
         "# Arona 调试接口（GUI「关于」页也能改）。\n\
         # lan 控制局域网访问，group 是发送自检的群号（0 表示未配置）。\n{yaml}"
     );
-    use std::io::Write;
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
-        .map_err(|err| format!("创建调试设置暂存文件失败：{err}"))?;
-    file.write_all(text.as_bytes())
-        .map_err(|err| err.to_string())?;
-    file.persist(path)
-        .map_err(|err| format!("写 {} 失败: {err}", path.display()))?;
-    Ok(())
+    crate::config::save_yaml::<Settings>(path, &text)
+        .map_err(|err| format!("写 {} 失败: {err}", path.display()))
 }
 
 /// 生成够长的令牌：两个 UUID v4 拼成 64 个十六进制字符
@@ -985,7 +986,7 @@ mod tests {
 
     /// 端到端：真的起一个监听、真的发 HTTP。端口给 0 让系统挑，避免和本机别的东西撞。
     #[tokio::test]
-    async fn http_serves_snapshot_and_enforces_the_token() {
+    async fn smoke_http_serves_snapshot_and_enforces_the_token() {
         let _guard = HTTP_TEST_LOCK.lock().await;
         let config = ServeConfig {
             bind: "127.0.0.1:0".to_string(),

@@ -7,7 +7,6 @@ use crate::onebot::http_api::HttpApiServer;
 use crate::onebot::http_reverse::{HttpReverseConnection, HttpReverseState};
 use crate::onebot::ws_forward::{RunState, WsForwardConnection};
 use crate::onebot::ws_reverse::{WsReverseConnection, WsReverseState};
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub struct OneBotApplication {
@@ -129,6 +128,10 @@ impl OneBotApplication {
 
     /// 停止全部连接与 HTTP 服务，并清空注册表
     pub fn stop(&self) {
+        self.stop_connections();
+    }
+
+    fn stop_connections(&self) -> (Vec<Arc<dyn OneBotConnection>>, Vec<Arc<HttpApiServer>>) {
         let connections: Vec<Arc<dyn OneBotConnection>> = {
             let mut guard = self.connections.lock().unwrap();
             std::mem::take(&mut *guard)
@@ -144,19 +147,39 @@ impl OneBotApplication {
             server.stop();
         }
         self.registry.clear();
+        (connections, servers)
+    }
+
+    pub async fn stop_and_wait(&self) {
+        let (connections, servers) = self.stop_connections();
+        for connection in connections {
+            connection.wait_stopped().await;
+        }
+        for server in servers {
+            super::connection::wait_task(&server.task).await;
+        }
+    }
+
+    pub async fn reload_and_wait(&self, new_config: OneBotConfig) {
+        self.stop_and_wait().await;
+        self.apply_connections(new_config);
     }
 
     /// 热重载：按新配置重启全部连接（必须在 tokio 运行期内调用）
     pub fn reload(&self, new_config: OneBotConfig) {
         crate::runtime::log::info("[OneBot] 正在应用新配置（热重载连接）...");
         self.stop();
+        self.apply_connections(new_config);
+    }
+
+    fn apply_connections(&self, new_config: OneBotConfig) {
         {
             let mut guard = self.config.write().unwrap();
             *guard = new_config.clone();
         }
         // 图片发送方式也在 onebot.yml 里，热重载时一并生效
         crate::runtime::config::set_send_image_as_file(new_config.send_image_as_file);
-        self.business.update_config(new_config.clone());
+        self.business.update_config(new_config);
         self.start();
         crate::runtime::log::info("[OneBot] 连接热重载完成");
     }
@@ -176,15 +199,12 @@ impl OneBotApplication {
 #[derive(Default)]
 pub struct OnebotOutlet {
     application: RwLock<Option<Arc<OneBotApplication>>>,
-    self_id: AtomicI64,
 }
 
 impl OnebotOutlet {
     /// 认领一份 OneBot 应用（宿主启动时调用；热重载换对象时再次覆盖即可）
     pub fn attach(&self, application: Arc<OneBotApplication>) {
-        let self_id = application.config().self_id;
         *self.application.write().unwrap() = Some(application);
-        self.self_id.store(self_id, Ordering::SeqCst);
     }
 
     /// 当前挂着的 OneBot 应用（GUI 管理面板与连接热重载用它）
@@ -204,7 +224,8 @@ impl OnebotOutlet {
 
     /// 机器人 QQ 号（onebot.yml 的 self_id）
     pub fn self_id(&self) -> i64 {
-        self.self_id.load(Ordering::SeqCst)
+        self.application()
+            .map_or(0, |app| app.config.read().unwrap().self_id)
     }
 
     /// 此刻是否连着实现端
@@ -229,6 +250,106 @@ pub fn global() -> Option<Arc<OneBotApplication>> {
 mod tests {
     use super::*;
     use crate::framework::Framework;
+
+    #[tokio::test]
+    async fn smoke_reload_closes_live_clients_and_routes_only_through_online_connections() {
+        use futures_util::StreamExt;
+        use tokio::time::{Duration, timeout};
+        let framework = Framework::new();
+        let registry = Arc::new(ConnectionRegistry::new());
+        let mut config = OneBotConfig {
+            self_id: 100,
+            ..Default::default()
+        };
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http.local_addr().unwrap();
+        let mut api = crate::config::onebot::default_connection(ConnectionType::Http);
+        api.host = "127.0.0.1".into();
+        api.port = http_addr.port();
+        api.enable = true;
+        config.connections.insert("http".into(), api);
+        let addr = second.local_addr().unwrap();
+        for (key, listener) in [("first", &first), ("second", &second)] {
+            let mut endpoint =
+                crate::config::onebot::default_connection(ConnectionType::WebSocketReverse);
+            endpoint.host = "127.0.0.1".into();
+            endpoint.enable = true;
+            endpoint.port = listener.local_addr().unwrap().port();
+            config.connections.insert(key.to_string(), endpoint);
+        }
+        let business = Arc::new(BusinessHandler::new(
+            config.clone(),
+            framework.clone(),
+            Arc::new(crate::runtime::dispatcher::CommandDispatcher::new()),
+            registry.clone(),
+        ));
+        let app = {
+            let _guard = crate::runtime::config::process_state_lock();
+            Arc::new(OneBotApplication::new(
+                config.clone(),
+                business,
+                registry.clone(),
+            ))
+        };
+        framework.onebot().attach(app.clone());
+        drop((first, second, http));
+        app.start();
+        assert!(registry.first().is_none());
+        let mut client = timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok((socket, _)) =
+                    tokio_tungstenite::connect_async(format!("ws://{addr}/onebot/v11")).await
+                {
+                    break socket;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let online = timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(online) = registry.first() {
+                    break online;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(online.id(), registry.all()[1].id());
+        online.send_raw("only available connection");
+        let frame = timeout(Duration::from_secs(2), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.to_text().unwrap(), "only available connection");
+        let http_client = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+        drop(http_client);
+        config.self_id = 200;
+        config.connections.clear();
+        timeout(Duration::from_secs(2), app.reload_and_wait(config))
+            .await
+            .unwrap();
+        assert_eq!(framework.onebot().self_id(), 200);
+        assert_eq!(app.business.self_id(), 200);
+        assert_eq!(
+            crate::debug::snapshot_of(&framework).connection.self_id,
+            200
+        );
+        assert!(!framework.onebot().is_online());
+        let _http_rebound = tokio::net::TcpListener::bind(http_addr).await.unwrap();
+        let _ws_rebound = tokio::net::TcpListener::bind(addr).await.unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(2), client.next())
+                .await
+                .unwrap(),
+            None | Some(Err(_)) | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+        ));
+    }
 
     /// 连接句柄属于实例：插件 dll 里 `OneBotApi` 取的就是它认领的那套 `Framework` 上的
     /// outlet。换成进程级 `static OnceCell` 后，dll 那份从来没人 `set`，宿主明明连着，

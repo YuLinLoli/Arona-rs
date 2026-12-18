@@ -1,5 +1,5 @@
-use super::AronaGui;
 use super::style::{accent, card_row, section_title};
+use super::{AronaGui, Request};
 use crate::admin;
 use eframe::egui;
 
@@ -16,8 +16,8 @@ pub(super) struct ListEdit {
 }
 
 pub(super) struct CachedFields {
-    modified: Option<std::time::SystemTime>,
-    fields: Vec<admin::Field>,
+    pub modified: Option<std::time::SystemTime>,
+    pub result: Result<Vec<admin::Field>, String>,
 }
 
 impl AronaGui {
@@ -26,15 +26,17 @@ impl AronaGui {
         let (Some(plugin), Some(cache)) = (&self.selected_plugin, &self.plugin_fields) else {
             return;
         };
-        let pending = cache.fields.iter().find_map(|field| {
+        let Ok(fields) = &cache.result else {
+            return;
+        };
+        let pending = fields.iter().find_map(|field| {
             let id = scalar_id(plugin, &field.path).with("text");
             let text = ctx.data_mut(|data| data.remove_temp::<String>(id))?;
             let next = parse_scalar(&field.value, text)?;
             (next != field.value).then_some((&field.path, next))
         });
         if let Some((path, value)) = pending {
-            let result = admin::set_plugin_field(plugin, path, value);
-            self.note(result);
+            self.send(Request::Field(plugin.clone(), path.clone(), value));
             self.plugin_fields = None;
         }
     }
@@ -43,29 +45,27 @@ impl AronaGui {
     /// 布尔=勾选框，数字与字符串=文本框（颜色串旁边多一块色板）。
     /// 键名像凭据的那一类根本到不了这里——`admin::plugin_fields` 就挡掉了。
     pub(super) fn plugin_config_card(&mut self, ui: &mut egui::Ui, dark: bool, plugin: &str) {
-        let modified = crate::config::plugin_config::loaded_modified(plugin);
-        if self
-            .plugin_fields
-            .as_ref()
-            .is_none_or(|cache| cache.modified != modified)
-        {
-            self.plugin_fields = Some(CachedFields {
-                modified,
-                fields: admin::plugin_fields(plugin),
-            });
-            self.list_edit = None;
-        }
-        let fields = &self.plugin_fields.as_ref().unwrap().fields;
+        let fields = match self.plugin_fields.as_ref().map(|cache| &cache.result) {
+            Some(Ok(fields)) => fields,
+            Some(Err(error)) => {
+                ui.colored_label(
+                    super::style::error_color(dark),
+                    format!("{error}。请修正配置文件并保存，框架会自动重载。"),
+                );
+                return;
+            }
+            None => {
+                ui.spinner();
+                return;
+            }
+        };
         let mut writes = Vec::new();
         let list_edit = &mut self.list_edit;
         let list_inputs = &mut self.list_inputs;
 
         card_row(ui, dark, |ui| {
             section_title(ui, "配置");
-            ui.weak(
-                "这一区由插件自己声明，框架只按值的类型给控件；键名像凭据的一律不显示。\
-                 每项上面的灰字是插件自己写的说明。改完立即写进该插件的配置文件并热生效。",
-            );
+            ui.weak("文本和数字在回车或失焦时保存，开关立即生效。敏感字段已隐藏。");
             ui.add_space(8.0);
             if fields.is_empty() {
                 ui.weak("这个插件没有可以在这里改的配置项（要么全是结构，要么都挡掉了）。");
@@ -87,14 +87,12 @@ impl AronaGui {
                         );
                         ui.add_space(6.0);
                         ui.weak(field_kind_hint(&field.value));
-                        if let serde_yaml::Value::String(text) = &field.value {
-                            if let Some(color) = swatch_color(text) {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(46.0, 14.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().rect_filled(rect, 3.0, color);
-                            }
+                        if let serde_yaml::Value::String(text) = &field.value
+                            && let Some(color) = swatch_color(text)
+                        {
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(46.0, 14.0), egui::Sense::hover());
+                            ui.painter().rect_filled(rect, 3.0, color);
                         }
                     });
 
@@ -130,8 +128,7 @@ impl AronaGui {
             }
         });
         for (path, value) in writes {
-            self.note(admin::set_plugin_field(plugin, &path, value));
-            self.plugin_fields = None;
+            self.send(Request::Field(plugin.to_owned(), path, value));
         }
     }
 }
@@ -362,12 +359,11 @@ fn number_item(text: &str) -> serde_yaml::Value {
     if let Ok(int) = text.parse::<i64>() {
         return serde_yaml::Value::from(int);
     }
-    if let Ok(float) = text.parse::<f64>() {
-        if float.is_finite() {
-            if let Ok(value) = serde_yaml::to_value(float) {
-                return value;
-            }
-        }
+    if let Ok(float) = text.parse::<f64>()
+        && float.is_finite()
+        && let Ok(value) = serde_yaml::to_value(float)
+    {
+        return value;
     }
     serde_yaml::Value::String(text.to_string())
 }

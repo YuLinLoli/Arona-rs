@@ -2,7 +2,7 @@ use super::preferences::ThemePref;
 use eframe::egui;
 
 fn accent_rgb(dark: bool) -> (u8, u8, u8) {
-    if dark { (96, 196, 240) } else { (0, 128, 186) }
+    if dark { (130, 189, 255) } else { (37, 99, 195) }
 }
 
 /// 主强调色：黑夜用亮天蓝，白天用深蓝，两者在各自背景上都有足够对比度
@@ -37,15 +37,15 @@ pub(super) fn apply_palette(ctx: &egui::Context, dark: bool) {
     // 背景：深色用带一点蓝的深灰，浅色用接近白的蓝白
     let (panel, card, field, faint, stroke) = if dark {
         (
-            egui::Color32::from_rgb(17, 21, 27),
-            egui::Color32::from_rgb(26, 32, 41),
+            egui::Color32::from_rgb(15, 23, 37),
+            egui::Color32::from_rgb(25, 36, 54),
             egui::Color32::from_rgb(12, 15, 20),
             egui::Color32::from_rgb(23, 28, 35),
             egui::Color32::from_rgb(48, 57, 71),
         )
     } else {
         (
-            egui::Color32::from_rgb(243, 247, 251),
+            egui::Color32::from_rgb(242, 246, 252),
             egui::Color32::from_rgb(255, 255, 255),
             egui::Color32::from_rgb(252, 253, 255),
             egui::Color32::from_rgb(237, 243, 250),
@@ -59,6 +59,7 @@ pub(super) fn apply_palette(ctx: &egui::Context, dark: bool) {
     visuals.faint_bg_color = faint;
     visuals.hyperlink_color = accent(dark);
     visuals.window_stroke = line(1.0, stroke);
+    visuals.widgets.noninteractive.bg_stroke = line(1.0, stroke);
     visuals.window_shadow = egui::Shadow {
         offset: [0, 6],
         blur: 18,
@@ -141,7 +142,7 @@ pub(super) fn apply_palette(ctx: &egui::Context, dark: bool) {
 fn card(dark: bool) -> egui::Frame {
     egui::Frame::NONE
         .fill(if dark {
-            egui::Color32::from_rgb(26, 32, 41)
+            egui::Color32::from_rgb(25, 36, 54)
         } else {
             egui::Color32::WHITE
         })
@@ -153,13 +154,21 @@ fn card(dark: bool) -> egui::Frame {
                 egui::Color32::from_rgb(224, 232, 241)
             },
         ))
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(12, 10))
+        .corner_radius(egui::CornerRadius::same(13))
+        .inner_margin(egui::Margin::symmetric(16, 14))
 }
 
 /// 分节小标题
 pub(super) fn section_title(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(egui::RichText::new(text).strong().size(15.0)).selectable(false));
+    ui.add(egui::Label::new(egui::RichText::new(text).strong().size(16.0)).selectable(false));
+}
+
+pub(super) fn secondary(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(165, 184, 210)
+    } else {
+        egui::Color32::from_rgb(91, 110, 136)
+    }
 }
 
 /// 整行宽度的卡片：把一段内容包成一块圆角面板，用于把长页面切成可读的分块
@@ -172,43 +181,6 @@ pub(super) fn card_row<T>(
         ui.set_width(ui.available_width());
         add(ui)
     })
-}
-
-/// 页签按钮：选中时用主色实心，未选中时只有一圈淡描边
-pub(super) fn tab_button(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
-    let visuals = ui.visuals().clone();
-    let dark = visuals.dark_mode;
-    let text = egui::RichText::new(label)
-        .size(14.0)
-        .strong()
-        .color(if selected {
-            if dark {
-                egui::Color32::from_rgb(8, 14, 20)
-            } else {
-                egui::Color32::WHITE
-            }
-        } else {
-            visuals.widgets.inactive.fg_stroke.color
-        });
-    ui.add(
-        egui::Button::new(text)
-            .min_size(egui::vec2(86.0, 30.0))
-            .fill(if selected {
-                accent(dark)
-            } else {
-                egui::Color32::TRANSPARENT
-            })
-            .stroke(line(
-                if selected { 0.0 } else { 1.0 },
-                if dark {
-                    egui::Color32::from_rgb(48, 57, 71)
-                } else {
-                    egui::Color32::from_rgb(214, 224, 236)
-                },
-            ))
-            .corner_radius(egui::CornerRadius::same(8)),
-    )
-    .clicked()
 }
 
 /// 外观下拉（返回是否改了选择）
@@ -229,7 +201,7 @@ pub(super) fn theme_combo(ui: &mut egui::Ui, theme: &mut ThemePref) -> bool {
 pub(super) fn pane_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::NONE
         .fill(ctx.style().visuals.panel_fill)
-        .inner_margin(egui::Margin::symmetric(14, 10))
+        .inner_margin(egui::Margin::symmetric(20, 17))
 }
 
 /// 纵向滚动区：`auto_shrink(false)` 让它始终占满可用高度，否则会被内容撑开、滚不起来
@@ -244,7 +216,7 @@ pub(super) fn bar_frame(ctx: &egui::Context) -> egui::Frame {
     let visuals = ctx.style().visuals.clone();
     egui::Frame::NONE
         .fill(if visuals.dark_mode {
-            egui::Color32::from_rgb(23, 29, 37)
+            egui::Color32::from_rgb(25, 36, 54)
         } else {
             egui::Color32::WHITE
         })
@@ -263,9 +235,9 @@ pub(super) fn error_color(dark: bool) -> egui::Color32 {
 
 pub(super) fn ok_color(dark: bool) -> egui::Color32 {
     if dark {
-        egui::Color32::LIGHT_GREEN
+        egui::Color32::from_rgb(91, 214, 180)
     } else {
-        egui::Color32::from_rgb(0, 120, 0)
+        egui::Color32::from_rgb(8, 128, 105)
     }
 }
 

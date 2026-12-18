@@ -1,39 +1,54 @@
 use super::style::{card_row, error_color, section_title, warn_color};
-use super::{AronaGui, Msg};
+use super::{AronaGui, Request};
 use crate::admin;
 use eframe::egui;
 
 impl AronaGui {
-    pub(super) fn fetch_groups(&mut self, ctx: &egui::Context) {
-        self.loading_groups = true;
+    pub(super) fn fetch_groups(&mut self, _ctx: &egui::Context) {
+        if self.loading_groups {
+            return;
+        }
+        self.group_request = self.group_request.wrapping_add(1);
+        self.loading_groups = self.send(Request::Groups(self.group_request));
         self.groups_error = None;
-        self.spawn(ctx, async { Msg::Groups(admin::group_list().await) });
     }
 
-    fn fetch_members(&mut self, group_id: i64, ctx: &egui::Context) {
-        self.loading_members = true;
+    fn fetch_members(&mut self, group_id: i64, _ctx: &egui::Context) {
         self.members_error = None;
         self.members_for = Some(group_id);
         self.members.clear();
         self.member_request = self.member_request.wrapping_add(1);
-        let request = self.member_request;
-        self.spawn(ctx, async move {
-            Msg::Members(group_id, request, admin::group_members(group_id).await)
-        });
+        self.loading_members = self.send(Request::Members(group_id, self.member_request));
     }
 
     pub(super) fn group_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let dark = ui.visuals().dark_mode;
         section_title(ui, "群列表");
+        use crate::config::arona::GroupMode;
+        let current = self.config.mode();
+        let mut mode = current;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut mode, GroupMode::All, "全部启用");
+            ui.selectable_value(&mut mode, GroupMode::Whitelist, "白名单");
+            ui.selectable_value(&mut mode, GroupMode::Blacklist, "黑名单");
+        });
+        if mode != current {
+            self.send(Request::Mode(mode));
+        }
+        ui.weak(match current {
+            GroupMode::All => "关闭单个群后自动转为黑名单模式",
+            GroupMode::Whitelist => "仅响应勾选的群，清空后停用所有群",
+            GroupMode::Blacklist => "响应所有群，已取消勾选的群除外",
+        });
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("刷新群列表").clicked() {
                 self.fetch_groups(ctx);
             }
-            if ui.button("刷新成员").clicked() {
-                if let Some(group_id) = self.selected {
-                    self.fetch_members(group_id, ctx);
-                }
+            if ui.button("刷新成员").clicked()
+                && let Some(group_id) = self.selected
+            {
+                self.fetch_members(group_id, ctx);
             }
         });
         ui.add_space(2.0);
@@ -53,7 +68,7 @@ impl AronaGui {
         }
         ui.add_space(4.0);
         let filter = self.group_filter.trim().to_lowercase();
-        let groups = self.groups.clone();
+        let groups = &self.groups;
         let matched = groups
             .iter()
             .filter(|info| {
@@ -81,9 +96,9 @@ impl AronaGui {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
                 if groups.is_empty() {
-                    ui.weak("暂无群（连接 OneBot 后点「刷新群列表」）");
+                    ui.weak("连接 OneBot 后自动获取群列表。");
                 }
-                for info in &groups {
+                for info in groups {
                     if !filter.is_empty()
                         && !info.name.to_lowercase().contains(&filter)
                         && !info.group_id.to_string().contains(&filter)
@@ -98,7 +113,13 @@ impl AronaGui {
                     };
                     // 插件登记的条目（"这个群订了谁"）。只搬运不解释：标题与文字都是插件给的。
                     // 列表里最多三行、每行最多三个名字，全量到右边的详情卡片去看。
-                    let shown = shown_preview(&admin::peer_rows(info.group_id));
+                    let shown = shown_preview(
+                        self.state
+                            .views
+                            .iter()
+                            .filter(|(group, _, _)| *group == info.group_id)
+                            .flat_map(|(_, _, rows)| rows),
+                    );
                     let label = egui::RichText::new(format!(
                         "{mark} {}\n　{} · {} 人{tag}{shown}",
                         info.name, info.group_id, info.member_count
@@ -124,11 +145,16 @@ impl AronaGui {
 
     pub(super) fn group_detail(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(group_id) = self.selected else {
-            self.empty_state(
-                ui,
-                "还没有选择群",
-                "在左侧点一个群，就能配置成员黑名单；插件与功能的开关请到「插件管理」页按插件改",
-            );
+            if self.state.online == 0 && self.groups.is_empty() {
+                self.empty_state(ui, "等待 OneBot 连接", "连接后可以查看群成员并设置黑名单。");
+                ui.vertical_centered(|ui| {
+                    if ui.button("管理连接").clicked() {
+                        self.switch(ctx, super::Tab::Connections);
+                    }
+                });
+            } else {
+                self.empty_state(ui, "选择一个群", "在左侧选择群，即可查看成员和设置黑名单。");
+            }
             return;
         };
         let info = self
@@ -156,25 +182,23 @@ impl AronaGui {
         ui.add_space(8.0);
         card_row(ui, dark, |ui| {
             ui.horizontal(|ui| {
-                let mut enabled = info.as_ref().map(|item| item.enabled).unwrap_or(true);
+                let mut enabled = self.config.allows_group(group_id);
                 if ui.checkbox(&mut enabled, "机器人在此群启用").changed() {
-                    self.note(admin::set_group_enabled(group_id, enabled));
-                    self.fetch_groups(ctx);
+                    self.send(Request::Group(group_id, enabled));
                 }
-                if info.as_ref().map(|item| item.all_groups).unwrap_or(false) {
-                    ui.weak("(arona.yml 的 groups 为空: 默认响应所有群)");
-                }
-                if let Some(item) = &info {
-                    if item.local_only {
-                        ui.colored_label(warn_color(dark), "(不在 OneBot 群列表中)");
-                    }
+                if info.as_ref().is_some_and(|item| item.local_only) {
+                    ui.colored_label(warn_color(dark), "(不在 OneBot 群列表中)");
                 }
             });
         });
         // 功能开关与插件开关都改到「插件管理」页编辑了（那一页按插件管它的功能与启用群）。
         // 这里只报状态并指路：编辑口留一处，两处都能改同一份名单迟早互相打脸。
         let off_features = info.as_ref().map(|item| item.disabled_count).unwrap_or(0);
-        let off_plugins = admin::group_disabled_plugins(group_id).len();
+        let off_plugins = self
+            .config
+            .group_settings
+            .get(&group_id.to_string())
+            .map_or(0, |rule| rule.disabled_plugins.len());
         if off_features > 0 || off_plugins > 0 {
             ui.add_space(10.0);
             card_row(ui, dark, |ui| {
@@ -214,10 +238,9 @@ impl AronaGui {
                 ui.colored_label(error_color(dark), err);
             }
             ui.horizontal(|ui| {
-                ui.weak(format!("配置文件: {}", admin::arona_file()));
+                ui.weak("群配置").on_hover_text(&self.state.config_path);
                 if ui.button("清空该群的设置").clicked() {
-                    self.note(admin::clear_group_setting(group_id));
-                    self.fetch_groups(ctx);
+                    self.send(Request::ClearGroup(group_id));
                 }
             });
             let filter = self.member_filter.trim().to_lowercase();
@@ -299,19 +322,14 @@ impl AronaGui {
                                 );
                                 ui.label(role_text);
                                 if ui.checkbox(&mut group_black, "").changed() {
-                                    let result =
-                                        admin::set_group_blacklist(group_id, user_id, group_black);
-                                    if result.is_ok() {
-                                        self.members[index].blacklisted = group_black;
-                                    }
-                                    self.note(result);
+                                    self.send(Request::Blacklist(
+                                        Some(group_id),
+                                        user_id,
+                                        group_black,
+                                    ));
                                 }
                                 if ui.checkbox(&mut global_black, "").changed() {
-                                    let result = admin::set_global_blacklist(user_id, global_black);
-                                    if result.is_ok() {
-                                        self.members[index].global_blacklisted = global_black;
-                                    }
-                                    self.note(result);
+                                    self.send(Request::Blacklist(None, user_id, global_black));
                                 }
                                 ui.end_row();
                             }
@@ -327,11 +345,11 @@ impl AronaGui {
 ///
 /// 单独抽成一个**纯函数**是因为：这段拼法一旦错行（漏了名字、把上限当成了总数），
 /// 在真实面板上要人肉盯才知道，而它又是唯一决定"这个群看上去订了谁"的地方。
-fn shown_preview(rows: &[(String, crate::views::ViewRow)]) -> String {
+fn shown_preview<'a>(rows: impl IntoIterator<Item = &'a crate::views::ViewRow>) -> String {
     const LINE_LIMIT: usize = 3;
     const ITEM_LIMIT: usize = 3;
     let mut out = String::new();
-    for (_, row) in rows {
+    for row in rows {
         if row.items.is_empty() {
             continue;
         }
@@ -368,7 +386,7 @@ mod tests {
             ("bilibili".to_string(), row("特别关注", 1)),
             ("bilibili".to_string(), row("第五行", 1)),
         ];
-        let preview = shown_preview(&rows);
+        let preview = shown_preview(rows.iter().map(|(_, row)| row));
         assert_eq!(preview.matches('\n').count(), 3, "只该画三行: {preview}");
         assert!(
             preview.contains("UP 主：UP 主1、UP 主2"),
@@ -404,7 +422,10 @@ mod tests {
                 ],
             },
         )];
-        let text = format!("● 测试群\n　20001 · 12 人{}", shown_preview(&rows));
+        let text = format!(
+            "● 测试群\n　20001 · 12 人{}",
+            shown_preview(rows.iter().map(|(_, row)| row))
+        );
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 240.0));
         let output = ctx.run(

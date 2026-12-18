@@ -1,10 +1,8 @@
 //! 运行期模块（对应原版 runtime 包）
 pub mod args;
-/// 框架随包资源：安装到运行目录的那份中文字体，GUI 与所有出图插件共用同一个出口
 pub mod assets;
 /// 带有效期的读缓存原语：远端事实（身份、资料）按需读一次就靠它留住
 pub mod cache;
-/// 聊天记录缓存：进出记账、旧消息引用还原、按存储 id 撤回
 pub mod chatlog;
 pub mod config;
 pub mod console;
@@ -15,14 +13,11 @@ pub mod dialog;
 pub mod dispatcher;
 /// 管理员权限申请（Windows UAC 提权）
 pub mod elevate;
-/// 框架内置的 HTTP 出口：插件请宿主代发，自己不必带 reqwest
 pub mod http;
 pub mod log;
-/// 进程自己的内存占用（面板右上角那一格，5 秒一采样）
 pub mod memory;
 pub mod message;
 pub mod paths;
-/// 远端资料的按需读缓存（群成员/陌生人），挂在框架实例上
 pub mod peers;
 /// 平台体检：发行版信息与运行期动态库依赖（Linux 上是实活，其它平台是空实现）
 pub mod platform;
@@ -30,19 +25,16 @@ pub mod platform;
 pub mod priority;
 /// 过期数据清理：框架统一排期与播报，插件只交删除动作
 pub mod purge;
-/// 进程 tokio 运行时句柄：GUI 线程等没有上下文的地方靠它投递后台任务
 pub mod reactor;
-/// 用另一套参数重新拉起自身（软件 OpenGL 兜底 / 渲染后端卡死后换一个）
-#[cfg(feature = "gui")]
+/// 插件升级或回滚后重新拉起核心
 pub mod relaunch;
 pub mod services;
 #[cfg(feature = "gui")]
 pub mod softgl;
-/// 惰性字面：出图插件共用的「一份字体字节 + 有界字形缓存」，见模块头注释
 pub mod text;
 pub mod value;
 
-/// 构造 tokio 多线程运行时（机器人与 GUI 共用）。
+/// 为机器人核心构造 tokio 多线程运行时。
 ///
 /// 工作线程数至少 4：`new_multi_thread` 默认等于 CPU 核心数，单核/双核服务器上只有
 /// 1~2 个线程，任何一个同步任务（SQLite 查询、文件写入、图片渲染兜底）都会把整条

@@ -5,11 +5,9 @@
 //! 在这类机器上就完全打不开。解决办法是把 Mesa 的软件渲染版 `opengl32.dll`（llvmpipe）
 //! 放进 exe 同级的 `softgl\` 目录，用 CPU 把界面画出来。
 //!
-//! 为什么要“重启自己”：`glutin_wgl_sys` 是以 `#[link(name = "opengl32")]` 静态导入
-//! opengl32.dll 的（本 exe 的延迟加载表里也有它）。进程一旦真的调用过 GL，系统那份
-//! opengl32.dll 就已被加载并常驻，之后再改 DLL 搜索路径也不会生效。所以主进程在所有
-//! 渲染后端都失败后，会以 `--softgl` 重新拉起自身；子进程在 main 最开头调用 [`activate`]，
-//! 先把 `softgl\` 塞进 DLL 搜索路径，再交给 eframe 用 glow 渲染。
+//! 每次尝试使用独立面板进程。进程一旦调用过 GL，系统的 opengl32.dll 就已加载，
+//! 改 DLL 搜索路径也不会生效。Mesa 面板在创建窗口前调用 [`activate`]，先把 `softgl\`
+//! 加入 DLL 搜索路径，再交给 eframe 用 glow 渲染。核心的 DLL 搜索路径不受影响。
 //!
 //! 获取依赖文件：`powershell -ExecutionPolicy Bypass -File scripts/fetch-softgl.ps1`
 
@@ -20,7 +18,7 @@ const SOFTGL_DIR_NAME: &str = "softgl";
 
 /// opengl32.dll 是否存在（Mesa 的 WGL 前端，配合同目录的 libgallium_wgl.dll 使用）
 fn has_opengl(dir: &Path) -> bool {
-    dir.join("opengl32.dll").is_file()
+    dir.join("opengl32.dll").is_file() && dir.join("libgallium_wgl.dll").is_file()
 }
 
 /// 定位 softgl 目录：`ARONA_SOFTGL_DIR` -> exe 同级 -> 工作目录 -> 数据目录
@@ -67,8 +65,7 @@ static ACTIVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// 把 softgl 目录加入 DLL 搜索路径，并强制 Mesa 走 llvmpipe 软件光栅化。
 ///
-/// 必须在任何 opengl32 调用（eframe/glutin 创建上下文）之前调用：main 最开头（--softgl）
-/// 或 gui::run 创建线程之前。重复调用是安全的（幂等）。
+/// 必须在面板创建线程和调用 opengl32 之前调用。重复调用是安全的（幂等）。
 pub fn activate() -> bool {
     *ACTIVATED.get_or_init(activate_once)
 }
@@ -76,7 +73,7 @@ pub fn activate() -> bool {
 fn activate_once() -> bool {
     let Some(dir) = dir() else {
         crate::runtime::console::eprint_safe(
-            "[Arona] 请求了软件 OpenGL 模式，但没找到 softgl 目录（应含有 opengl32.dll）",
+            "[Arona] 软件 OpenGL 依赖不完整，请检查 softgl 下的 opengl32.dll 和 libgallium_wgl.dll",
         );
         return false;
     };
@@ -104,7 +101,7 @@ fn activate_once() -> bool {
 /// 设置环境变量（仅当用户没自己指定时）
 fn set_default_env(key: &str, value: &str) {
     if std::env::var_os(key).is_none() {
-        // SAFETY: 只在启动阶段（main 最开头或 gui::run 创建线程之前）调用，此后不再改动环境
+        // SAFETY: 只在面板创建线程之前调用，此后不再改动环境
         unsafe { std::env::set_var(key, value) };
     }
 }
@@ -116,8 +113,8 @@ pub fn relaunch(args: &[String]) -> bool {
     // 带上 --softgl 与 ARONA_SOFTGL 双保险；已试过的后端进度(--gui-attempt=)一并丢弃，
     // 让新进程从「软件 OpenGL」这条候选重新开始
     let extra = vec!["--softgl".to_string()];
-    let envs = [("ARONA_SOFTGL", "1")];
-    let remove_envs = ["ARONA_RENDERER"];
+    let envs = [("ARONA_SOFTGL", "1"), ("ARONA_START_DELAY_MS", "1500")];
+    let remove_envs = ["ARONA_RENDERER", "ARONA_GUI_TIMEOUT"];
     match crate::runtime::relaunch::spawn_self(
         args,
         &extra,

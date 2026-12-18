@@ -172,8 +172,10 @@ pub fn state_of(id: &str) -> Option<PluginState> {
 /// 单个插件失败只记日志，不影响其余插件。
 pub fn install_all() -> Result<(), String> {
     ensure_dynamic_loader();
-    // 清掉上次「升级插件」留下的 .bak（那时旧进程还占着句柄删不掉，现在早退了）
-    dynamic::cleanup_stale(&crate::runtime::paths::plugins_dir());
+    let root = crate::runtime::paths::plugins_dir();
+    if !upgrade::pending(&root) {
+        dynamic::cleanup_stale(&root);
+    }
     manager().load_registered_loaders();
     for (id, reason) in manager().install_all() {
         log::error(format!("插件 {id} 登记失败: {reason}"));
@@ -321,7 +323,7 @@ mod tests {
     /// 全生命周期契约：install/configure/start 跑齐，停用后命令不再路由，stop 后资源归零。
     /// 这条用例同时是"多插件并存"的回归——两家插件各自的命令都要能路由。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn lifecycle_runs_two_plugins_independently() {
+    async fn smoke_lifecycle_runs_two_plugins_independently() {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         /// 最近命中的命令：1=甲，2=乙
         static LAST_HIT: AtomicUsize = AtomicUsize::new(0);
@@ -684,6 +686,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(crate::runtime::paths::plugin_data_dir(ID));
     }
 
+    #[test]
+    fn start_failure_prevents_downstream_start() {
+        struct Startup(PluginMeta);
+        impl AronaPlugin for Startup {
+            fn meta(&self) -> PluginMeta {
+                self.0.clone()
+            }
+            fn start(&self, _: &PluginContext) -> Result<(), String> {
+                if self.0.id == "BrokenStartup" {
+                    return Err("启动失败".into());
+                }
+                Ok(())
+            }
+        }
+        let framework = crate::framework::Framework::new();
+        let manager = framework.plugins();
+        manager.register(Arc::new(Startup(PluginMeta::new(
+            "BrokenStartup",
+            "parent",
+            "1",
+            "",
+        ))));
+        manager.register(Arc::new(Startup(
+            PluginMeta::new("DependentStartup", "child", "1", "").depends_on(&["BrokenStartup"]),
+        )));
+        assert!(manager.install_all().is_empty());
+        assert!(
+            manager
+                .configure_all(&LifecycleOptions {
+                    onebot_config: onebot_config(),
+                    test_notify: false
+                })
+                .is_empty()
+        );
+        assert_eq!(manager.start_all().len(), 2);
+        assert_eq!(
+            manager.find("DependentStartup").unwrap().state(),
+            PluginState::Disabled
+        );
+    }
+
     /// 依赖的落地行为：装配顺序按 depends 拓扑排（与登记顺序无关）、
     /// install 阶段某一家失败只淘汰它自己、硬依赖被停用时下游连锁停用。
     ///
@@ -691,7 +734,7 @@ mod tests {
     /// 那个位置换成一个**在 install 里主动失败**的插件——验的是同一件事：
     /// 单家失败不拖累别人。
     #[tokio::test(flavor = "current_thread")]
-    async fn dependencies_install_in_topological_order_and_cascade() {
+    async fn smoke_dependencies_install_in_topological_order_and_cascade() {
         struct Spec {
             id: &'static str,
             depends: &'static [&'static str],
@@ -722,6 +765,16 @@ mod tests {
             depends: &["DependParent"],
             broken: false,
         }))));
+        for (id, depends) in [
+            ("DependGrandchild", &["DependChild"][..]),
+            ("DependLeaf", &["DependGrandchild"][..]),
+        ] {
+            assert!(manager.register(Arc::new(Depending(Spec {
+                id,
+                depends,
+                broken: false
+            }))));
+        }
         assert!(manager.register(Arc::new(Depending(Spec {
             id: "DependParent",
             depends: &[],
@@ -763,7 +816,7 @@ mod tests {
         );
         assert!(manager.configure_all(&options).is_empty());
         assert!(manager.start_all().is_empty());
-        assert_eq!(manager.active_ids().len(), 2, "别家插件不受一家失败的影响");
+        assert_eq!(manager.active_ids().len(), 4, "别家插件不受一家失败的影响");
 
         // 停用被依赖者：依赖方连锁停用
         framework
@@ -771,6 +824,7 @@ mod tests {
             .set_disabled_plugins(vec!["DependParent".to_string()]);
         let changed = manager.sync_enabled_state();
         assert!(changed.contains(&"DependParent".to_string()));
+        assert!(manager.active_ids().is_empty());
         assert_eq!(
             manager.find("DependChild").unwrap().state(),
             PluginState::Disabled
@@ -789,9 +843,15 @@ mod tests {
             ),
             "install 失败的插件不该被运行期开关重新拉起"
         );
-        assert_eq!(manager.active_ids().len(), 2);
+        assert_eq!(manager.active_ids().len(), 4);
 
-        for id in ["DependChild", "DependParent", "DependStale"] {
+        for id in [
+            "DependChild",
+            "DependParent",
+            "DependStale",
+            "DependGrandchild",
+            "DependLeaf",
+        ] {
             let _ = std::fs::remove_dir_all(crate::runtime::paths::plugin_dir(id));
             let _ = std::fs::remove_dir_all(crate::runtime::paths::plugin_config_dir(id));
             let _ = std::fs::remove_dir_all(crate::runtime::paths::plugin_data_dir(id));

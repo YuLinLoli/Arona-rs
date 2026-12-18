@@ -7,7 +7,7 @@
 //! 3. **停用要收干净** —— `stop()` 之后由框架统一回收该插件的命令、事件订阅、
 //!    定时任务、后台任务与服务（mirai 靠 CoroutineScope 消失达成的同一效果）。
 //!
-//! 正路装载器是 [`dynamic::DynamicPluginLoader`]：启动时扫描 `plugins/` 目录，把用户
+//! 默认装载器 [`super::dynamic::DynamicPluginLoader`] 在启动时扫描 `plugins/` 目录，把用户
 //! 放进去的插件 dll 装配进来（对应 mirai 扫描 `plugins/` 找 jar）。
 //! [`BUILTIN_LOADER`] 只是"编译进了本程序的插件实例"这个兜底口子——框架自身的产物
 //! 永远走动态装载，宿主不链接任何功能插件。
@@ -178,7 +178,7 @@ impl ManagedPlugin {
 
 /// 插件装载器：把"从哪弄到插件实例"这件事从生命周期里剥出来
 pub trait PluginLoader: Send + Sync {
-    /// 装载器名（写进 plugins/<id>/plugin.yml 便于诊断）
+    /// 装载器名（写进 `plugins/<id>/plugin.yml` 便于诊断）
     fn name(&self) -> &'static str;
     /// 交出本装载器发现的全部插件实例与它们的来源文件。
     /// 动态装载器给 dll 路径（「升级插件」靠它定位要替换的文件），静态装载器给 `None`。
@@ -433,6 +433,11 @@ impl PluginManager {
             if plugin.state() != PluginState::Ready {
                 continue;
             }
+            if !self.dependencies_active(&plugin) {
+                self.disable(&plugin);
+                failures.push((plugin.id().into(), "硬依赖启动失败，已停用此插件".into()));
+                continue;
+            }
             if let Err(reason) = self.start_one(&plugin) {
                 failures.push((plugin.id().to_string(), reason));
             }
@@ -537,35 +542,48 @@ impl PluginManager {
         let _ = self.start_one(plugin);
     }
 
+    fn dependencies_active(&self, plugin: &ManagedPlugin) -> bool {
+        plugin.meta().depends.iter().all(|id| {
+            self.find(id)
+                .is_some_and(|target| target.state() == PluginState::Active)
+        })
+    }
+
     /// 按当前停用名单协调生命周期：先按反依赖序停用（被依赖者最后走），
     /// 再按依赖序启用（依赖者先就位）。返回状态发生变化的插件 id。
     pub fn sync_enabled_state(&self) -> Vec<String> {
         let mut changed = Vec::new();
         let ordered = self.ordered();
+        let mut available = HashSet::new();
+        for plugin in &ordered {
+            if plugin.is_effectively_enabled(self)
+                && plugin.state().is_running()
+                && plugin
+                    .meta()
+                    .depends
+                    .iter()
+                    .all(|id| available.contains(&id.to_ascii_lowercase()))
+            {
+                available.insert(plugin.id().to_ascii_lowercase());
+            }
+        }
         for plugin in ordered.iter().rev() {
-            if plugin.state().is_running() && !plugin.is_effectively_enabled(self) {
+            if plugin.state().is_running() && !available.contains(&plugin.id().to_ascii_lowercase())
+            {
                 self.disable(plugin);
                 log::info(format!("插件已停用: {}", plugin.meta().name));
                 changed.push(plugin.id().to_string());
             }
         }
         for plugin in &ordered {
-            let state = plugin.state();
-            if plugin.is_effectively_enabled(self)
-                && (state == PluginState::Disabled || matches!(state, PluginState::Failed(_)))
+            if plugin.state() == PluginState::Disabled
+                && plugin.is_effectively_enabled(self)
+                && self.dependencies_active(plugin)
             {
                 self.bring_up(plugin);
                 if plugin.state() == PluginState::Active {
                     changed.push(plugin.id().to_string());
                 }
-            }
-        }
-        // 依赖被停掉的下游：再来一轮停用（is_effectively_enabled 已能算出）
-        for plugin in ordered.iter().rev() {
-            if plugin.state().is_running() && !plugin.is_effectively_enabled(self) {
-                self.disable(plugin);
-                log::info(format!("插件 {} 因依赖不可用而停用", plugin.meta().name));
-                changed.push(plugin.id().to_string());
             }
         }
         changed

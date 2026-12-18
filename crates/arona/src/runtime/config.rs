@@ -24,8 +24,8 @@ struct RegisteredFeature {
 }
 
 pub struct RuntimeConfig {
-    /// 允许响应的群号列表，留空表示响应所有群
     pub groups: RwLock<Vec<i64>>,
+    group_policy: RwLock<(crate::config::arona::GroupMode, Vec<i64>)>,
     /// 管理员 QQ 号列表
     pub managers: RwLock<Vec<i64>>,
     /// 机器人 QQ
@@ -50,6 +50,7 @@ impl Default for RuntimeConfig {
     fn default() -> RuntimeConfig {
         RuntimeConfig {
             groups: RwLock::new(Vec::new()),
+            group_policy: RwLock::new((crate::config::arona::GroupMode::All, Vec::new())),
             managers: RwLock::new(Vec::new()),
             bot_id: RwLock::new(0),
             end_with_sensei: RwLock::new(String::from("老师")),
@@ -253,13 +254,13 @@ impl Gating {
         }
     }
 
-    /// 该群在不在授权名单里（名单为空 = 所有群都授权）；私聊没有群号，一律放行
     pub fn group_authorized(&self, group_id: Option<i64>) -> bool {
         let Some(group_id) = group_id else {
             return true;
         };
         let groups = self.config.groups.read().unwrap();
-        groups.is_empty() || groups.contains(&group_id)
+        let policy = self.config.group_policy.read().unwrap();
+        policy.0.allows(group_id, &groups, &policy.1)
     }
 
     /// 持锁**就地**读某个群的设置：这几道判断在热路径上（每条事件、每个钩子都会问一遍），
@@ -307,11 +308,38 @@ impl Gating {
     }
 
     pub fn set_groups(&self, groups: Vec<i64>) {
-        *self.config.groups.write().unwrap() = groups;
+        use crate::config::arona::GroupMode;
+        let mode = if groups.is_empty() {
+            GroupMode::All
+        } else {
+            GroupMode::Whitelist
+        };
+        self.set_group_policy(mode, groups, Vec::new());
+    }
+
+    pub(crate) fn set_group_policy(
+        &self,
+        mode: crate::config::arona::GroupMode,
+        groups: Vec<i64>,
+        blocked: Vec<i64>,
+    ) {
+        let mut allowed = self.config.groups.write().unwrap();
+        *allowed = groups;
+        *self.config.group_policy.write().unwrap() = (mode, blocked);
     }
 
     pub fn groups(&self) -> Vec<i64> {
-        self.config.groups.read().unwrap().clone()
+        let groups = self.config.groups.read().unwrap();
+        let policy = self.config.group_policy.read().unwrap();
+        if policy.0 == crate::config::arona::GroupMode::Blacklist {
+            groups
+                .iter()
+                .copied()
+                .filter(|id| !policy.1.contains(id))
+                .collect()
+        } else {
+            groups.clone()
+        }
     }
 
     pub fn set_managers(&self, managers: Vec<i64>) {

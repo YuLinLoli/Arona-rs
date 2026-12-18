@@ -56,6 +56,12 @@ pub fn root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+/// 返回本进程此前是否已处理旧目录。面板继承核心已经准备好的工作目录。
+pub(crate) fn mark_migrated() -> bool {
+    static MIGRATED: AtomicBool = AtomicBool::new(false);
+    MIGRATED.swap(true, Ordering::SeqCst)
+}
+
 /// 创建 config/data/logs/plugins 四类目录，并完成旧目录的一次性迁移；返回根目录。
 /// 各路径函数都会先调用它，所以插件不必显式初始化目录。
 pub fn prepare() -> PathBuf {
@@ -65,8 +71,7 @@ pub fn prepare() -> PathBuf {
     }
     // 只迁一次。用 AtomicBool 而不是 std::sync::Once：迁移过程要写日志，而 log 又会回来取
     // logs_dir()→prepare()，Once 遇到这种重入会永久阻塞（首次运行时整个进程直接卡死）。
-    static MIGRATED: AtomicBool = AtomicBool::new(false);
-    if !MIGRATED.swap(true, Ordering::SeqCst) {
+    if !mark_migrated() {
         migrate_legacy(&root);
     }
     root
@@ -122,33 +127,33 @@ pub fn chatlog_file() -> PathBuf {
     framework_data_dir().join("chatlog.db")
 }
 
-/// 某个插件的目录（plugins/<id>，放清单与随包资源）
+/// 某个插件的目录（`plugins/<id>`，放清单与随包资源）
 pub fn plugin_dir(plugin: &str) -> PathBuf {
     let dir = plugins_dir().join(plugin);
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
-/// 某个插件的配置目录（config/<id>）
+/// 某个插件的配置目录（`config/<id>`）
 pub fn plugin_config_dir(plugin: &str) -> PathBuf {
     let dir = config_root().join(plugin);
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
-/// 某个插件的配置文件（config/<id>/arona.yml）
+/// 某个插件的配置文件（`config/<id>/arona.yml`）
 pub fn plugin_config_file(plugin: &str) -> PathBuf {
     plugin_config_dir(plugin).join("arona.yml")
 }
 
-/// 某个插件的数据目录（data/<id>）
+/// 某个插件的数据目录（`data/<id>`）
 pub fn plugin_data_dir(plugin: &str) -> PathBuf {
     let dir = data_root().join(plugin);
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
-/// 某个插件的图片目录（data/<id>/image）：本地缓存图与渲染出的结果图都放这里
+/// 某个插件的图片目录（`data/<id>/image`），存放本地缓存图与渲染结果。
 pub fn plugin_image_dir(plugin: &str) -> PathBuf {
     let dir = plugin_data_dir(plugin).join("image");
     let _ = std::fs::create_dir_all(&dir);

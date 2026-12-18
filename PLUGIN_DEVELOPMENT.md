@@ -20,8 +20,8 @@
 
 ```
 Cargo.toml                 # 虚拟 workspace（resolver=2）
-crates/arona/              # 框架库 crate：包名 arona-rs（库名仍是 arona，见 §15），version=1.6.5
-crates/arona-host/         # 宿主可执行：name=arona-host, version=1.6.5, 产物 bin=arona-rs
+crates/arona/              # 框架库 crate：包名 arona-rs（库名仍是 arona，见 §15），version=1.7.0
+crates/arona-host/         # 宿主可执行：name=arona-host, version=1.7.0, 产物 bin=arona-rs
 plugins/hello/             # 示例插件：name=hello-plugin, crate-type=["cdylib", "rlib"]
 ```
 
@@ -29,10 +29,10 @@ plugins/hello/             # 示例插件：name=hello-plugin, crate-type=["cdyl
 编译出 `xxx_plugin.dll`（Linux: `xxx_plugin.so`）后由用户放进运行目录的 `plugins/`，
 框架启动时扫描装载（§22）。
 
-版本约定：框架与 host 同为 `1.6.5`，插件版本号各自演进。
+版本约定：框架与 host 同为 `1.7.0`，插件版本号各自演进。
 **插件接口的破坏性改动抬 `arona::plugin::abi::ABI_LAYOUT`**（与 crate 版本号无关），见 §6；
 **插件会读的那个类型换了布局**（`Framework`、`CommandContext`、`EventBody`、`BodyFilter`、`OneBotApi`
-这些，加字段/加变体/改字段类型）另抬 `arona::plugin::abi::ABI_LAYOUT`（当前 `9`），见 §22。
+这些，加字段/加变体/改字段类型）另抬 `arona::plugin::abi::ABI_LAYOUT`（当前 `11`），见 §22。
 
 运行期的落盘目录由框架统一规定（见 §7），插件不自己挑地方：
 
@@ -305,8 +305,7 @@ face.face(true).advance('活', 32.0);                             // 有真粗�
 画到哪个字才解析哪个字。三个出图插件过去各自抄了一遍这一层，现在只剩这一个实现。
 字面按三级取：配置指定 > 运行目录 `fonts/`（安装包释出的思源宋体简中，见
 `arona::runtime::assets::cjk_font`：常规 + 可选粗体，`.otf`/`.ttf`/`.ttc` 都认，按文件名里
-大小写无关的 `Regular` / `Bold` 分档）> 系统候选。GUI 面板读的是同一套字，所以**面板上的字和
-插件画在图上的字一致**——过去每个出图插件各自去系统目录猜一份，观感随这台机器装了什么字体漂，没法验收。
+大小写无关的 `Regular` / `Bold` 分档）> 系统候选。独立管理面板优先使用系统中文字体，缺少时加载随包的常规字重。
 `extra_folders` 那一参是插件自己的字体目录（如 `config/<插件>/font/`），配置里只写文件名时到那儿找。
 粗体是**另一份文件**（`SourceHanSerifCN-Bold.otf`），`has_bold()` 说有没有；没有的那一档
 `face(true)` 退回常规，要不要自己叠假粗由插件决定。`Metrics::ymin` 与 `line_metrics` 都沿用
@@ -317,9 +316,7 @@ fontdue 的口径（相对基线的下边界、向上为正），从 fontdue 迁
 - **路径**不用通道：`paths::root()` 就是工作目录，宿主那份框架代码与每个 dll 里那份算出来的是同一个
   路径，所以 `assets::cjk_font()` 是个普通函数。
 - **字节**走通道：布局 10 起 `HostBridge::fonts` 多一条出口，宿主把随包字体**读一次、常驻一份**，
-  把 `&'static [u8]` 借给每个 dll（dll 侧 `FontArc::try_from_slice` 是零拷贝借用），面板用
-  `egui::FontData::from_static` 拿的也是同一份。于是**进程里真就只有一份字体字节**，
-  不再是"三个插件 + 面板 = 四份 11 MB"。
+  把 `&'static [u8]` 借给同进程中的每个 dll（dll 侧 `FontArc::try_from_slice` 是零拷贝借用）。
   所有权全在宿主：dll 只读、永不 free，dll 被卸载这些字节也照旧在。
   命中判定按**路径全等**——用户拿配置指到别的字体文件时不会被这份借用的字节顶掉；
   宿主没随包字体（便携版没带 `fonts/`）时借出空指针，dll 退回自己读盘。
@@ -328,7 +325,7 @@ fontdue 的口径（相对基线的下边界、向上为正），从 fontdue 迁
 装载那一步会直接拒载（不是静默降级）。
 
 拿不到字体就报错，由插件退回自己的候选——没随包字体不该让功能挂掉。
-用户把自己那份字体丢进 `fonts/` 并按字重命名，就整体换掉了面板与所有卡片的字。
+用户把自己的字体放进 `fonts/` 并按字重命名，可替换使用随包字体的插件卡片上的文字样式。
 
 ## 8. 登记功能与命令
 
@@ -838,7 +835,7 @@ if let Some(service) = board.find_by_name("活动推送") {
 
 ## 12. 类型化配置 `config/<插件>/arona.yml`
 
-框架的 `config/arona.yml` 只认 `AronaConfig` 的那几个字段：`groups` / `managers` / `global_blacklist` /
+框架的 `config/arona.yml` 只认 `AronaConfig` 的那几个字段：`group_mode` / `groups` / `blocked_groups` / `managers` / `global_blacklist` /
 `group_settings` / `disabled_plugins` / `disabled_features` / `framework` / `chatlog`（名单由结构体现取，加字段不必另抄）。
 插件的业务配置各住各的文件。对应 mirai-console 的 `ConfigKey<T>` + `configManager`：**插件只写一个 serde 结构 + 字段注释**，
 模板渲染、默认值补齐、未知子键过滤全部由框架完成，不再手写 YAML。
@@ -1207,7 +1204,7 @@ ctx.clear_all_rows();       // 全摘（一般用不上：插件被停用时框�
 
    [dependencies]
    # 务必 default-features = false（§16）。arona 的版本必须与目标宿主完全一致
-   arona = { package = "arona-rs", version = "1.6.5", default-features = false }
+   arona = { package = "arona-rs", git = "https://github.com/YuLinLoli/Arona-rs", tag = "v1.7.0", default-features = false }
    # 类型化配置要 derive（§12）；命令/钩子的 async 体里要 tokio::time::sleep、select! 也得直依赖
    # （§22 的"两份 tokio"小节：框架按帧给这类任务补装运行时上下文）。
    # 起后台任务请用 ctx.spawn（§10），别裸 tokio::spawn，更不要 #[tokio::main]——运行时是宿主那一个
@@ -1218,10 +1215,8 @@ ctx.clear_all_rows();       // 全摘（一般用不上：插件被停用时框�
    `package = "arona-rs"` 那一行是本文档唯一需要解释的写法：**发布名是 `arona-rs`**
    （`arona` 这个名字在 crates.io 上早年被别的项目占了），而**库名仍是 `arona`**，
    所以源码照旧 `use arona::...`、feature 照旧写 `arona/gui`，只有 Cargo.toml 那一行带 `package`。
-   不想依赖 crates.io 时改成 `arona = { package = "arona-rs", path = "../Arona-rs/crates/arona", … }`
-   指到本地 clone（§17 的同源联调就是这么做的）；用 `git = "<框架仓库地址>", tag = "…"` 也行，
-   但**标签必须 ≥ `v1.1.0`**：`v1.0.0` 里还没有 §14.2 的对象模型，`ABI_LAYOUT` 也停在 3，
-   指着它写插件会一片 `unresolved import`、就算编过也会被装载时拒载。
+   本地联调可用 `path = "../Arona-rs/crates/arona"` 替换 `git` 和 `tag`（见 §17）。
+   发布插件时请使用与目标宿主相同的框架源码。`v1.7.0` 对应符号布局 11。
 
    另两条口径：`serde_json` 框架**不 re-export**，插件要自己 `json!(...)` 就得直依赖。它并非"只在自己家里用"——
    卡片段 `MessageSegment::Json(Value)` / `Xml(Value)` 与兜底段 `Raw { data: Value }` 装的就是这个类型，
@@ -1265,12 +1260,12 @@ ctx.clear_all_rows();       // 全摘（一般用不上：插件被停用时框�
 装载成功的标志是这三行日志：
 
 ```
-[Arona] 插件 ABI 握手通过: 布局 10
+[Arona] 插件 ABI 握手通过: 布局 11
 [Arona] 已装载动态插件: HelloPlugin 0.1.0 (hello_plugin.dll)
 [Arona] 插件已启动: HelloPlugin v0.1.0
 ```
 
-那个「布局 10」是当前符号布局版本（§22），每次抬它这里的打印就跟着变，核对时以 §22 为准。
+日志中的「布局 11」是当前符号布局版本，核对时以 §22 为准。
 
 `plugins/<id>/plugin.yml`、`config/<id>/arona.yml` 由框架在装载时自动写出来，GUI「插件管理」页
 立刻能开关它。换插件、删插件都不必重新编译框架，**但必须重启框架**——`plugins/` 只在启动时扫一遍，
@@ -1315,15 +1310,7 @@ cargo test               # rlib 那份给单测用，纯逻辑不必起宿主
 看启动日志有没有那三行「装载成功」的输出（§15）。装载失败一定会有明确的中文原因，
 不会静默不出现——先查日志再怀疑代码。
 
-改动后的验证口径（本地 GUI 构建需要 ATL，见下节"零依赖"约束；纯逻辑改动用 `--no-default-features` 更快）：
-
-```bash
-cargo check -p arona-rs --features gui --all-targets   # 含 GUI 代码与测试（-p 用包名 arona-rs）
-cargo test --workspace                              # 单测（生命周期门控/配置迁移/钩子/隔离实例）
-cargo test --release --workspace                    # CI 口径：AutoUploadReleaseBuild.yml 跑的是 release
-cargo clippy --workspace --all-targets              # 框架侧 error 级必须清零
-cargo fmt --all
-```
+在框架仓库内，日常只运行改动涉及的模块，例如 `cargo unit plugin::upgrade::`。跨模块改动可用 `cargo smoke` 快速验证核心流程。Linux 无 GUI 环境给命令加 `--no-default-features`。完整回归、示例插件与静态检查见 [README 的验证说明](README.md#验证)。
 
 或用 `.cargo/config.toml` 里的别名：`cargo build-release` / `cargo build-nogui` / `cargo build-plugin` /
 `cargo gui` / `cargo run-nogui` / `cargo dist`（整理交付产物）/ `cargo installer`（打安装包）。
@@ -1380,9 +1367,9 @@ GUI 相关的落地细节（改动前务必先读）：
 - 渲染后端按候选阶梯**从高到低**逐个降级：`glow`(硬件 OpenGL) → `wgpu(DX12/Vulkan+随包 DXC)` →
   `wgpu(全部后端+DXC)` → `wgpu(+FXC)` → `glow(软件 OpenGL llvmpipe，即随包的 softgl\)`，
   exe 同级没有 DXC 两个 dll 时自动跳过 DXC 两档。服务器/无显卡环境靠这个兜底。
-- 两层兜底都要留着：进程内的**卡死看门狗**（后端超时不出窗口就换下一个后端另起进程）+
-  `catch_unwind`；以及**进程级的闪退看门狗**（父进程盯子进程退出码，被驱动直接干掉时改用 CPU
-  软件渲染重启，用 `ARONA_GUI_GUARDED` 防止自己盯自己）。只留前者不够——硬闪退时什么都写不出来。
+- Windows 下同一个 exe 分别运行核心与面板。核心持有托盘、Tokio、OneBot、数据库和插件。内部参数 `--arona-panel` 只启动界面，跳过提权和插件装载。
+- `gui/ipc.rs` 定义匿名管道的消息格式。`gui/service.rs` 在核心端处理请求。新增界面功能时从核心请求数据和变更，插件可见的类型与 ABI 保持与 `gui` 开关无关。
+- `gui/startup.rs` 在核心中检查面板首帧和子进程退出状态。硬件渲染崩溃时优先换用随包 Mesa。全部失败时核心继续运行，可从托盘重试。收进托盘会结束面板进程，插件无需停止或重新装载。
 - 窗口尺寸是「逻辑点」，由 winit 按屏幕缩放比换算；前提是 `assets/arona.manifest` 声明了
   PerMonitorV2 DPI 感知，别删那几行。
 
@@ -1650,7 +1637,7 @@ mirai 的插件和框架在同一个 ClassLoader 树里，`MiraiInstance` 只有
 | --- | --- |
 | 宿主的进程默认实例 | `arona::quartz::*`、`arona::container::instance()`、`arona::plugin::manager()` 等自由函数全部落到宿主那套注册表 |
 | 宿主的日志出口 | `arona::runtime::log::info(..)` 进同一个日志文件、同一个 GUI 实时日志，来源标注仍按 `[插件名:动作]` |
-| 宿主登记的 tokio 句柄 | 在 GUI 主线程上装配插件时（面板里关掉再打开），`ctx.spawn` / 定时任务照样投得出去 |
+| 宿主登记的 tokio 句柄 | 在核心处理面板的启用请求、重新装配插件时，`ctx.spawn` 和定时任务仍使用宿主运行时 |
 | 宿主的 HTTP 代发通道 | `arona::runtime::http::*`（§14.1）把请求递给宿主那份 reqwest，插件不必自带客户端；举 `wanting_headers` 旗还能把响应头（含跳转链上每一跳的 `Set-Cookie`）一并拿回来 |
 | 宿主的定时任务通道 | `ctx.daily_job`/`repeat_job`/`single_job`/`delay_job`/`remove_job` 与 `arona::quartz::*` 都落到宿主那张表；条目由宿主分配与释放，插件只交一个回调句柄（§10） |
 | 宿主的会话展示板 | `ctx.publish_rows`/`clear_rows` 把"这个会话里我订了什么"交给宿主，GUI 的「插件管理」页按通用形状列出来（§14.3）。框架不读插件的数据文件，也不解释这些文字 |
@@ -1835,9 +1822,12 @@ tokio 也被静态链接成了两份，而"当前在哪个运行时里"这个上
 
 ### 握手核对的项目
 
+**布局 11 需要同时重编宿主和动态插件。** 本次调整了共享的配置结构和 OneBot 连接接口。布局 10 及更早的 DLL 和 SO 会被拒载。
+插件判断指定群能否响应时请使用 `gating().group_authorized(Some(group_id))`。`groups()` 只返回已明确登记且允许响应的群号，无法枚举所有已加入的群。
+
 | 项 | 来源 | 不一致的后果 |
 | --- | --- | --- |
-| 符号布局版本 | `arona::plugin::abi::ABI_LAYOUT`（当前 10） | 四个导出符号的签名、或**插件会读的那个类型**（`Framework`、`CommandContext`、`EventBody`、`BodyFilter`、`OneBotApi`、`PluginMeta`）换了布局，新旧不可混用。布局 6 起 `quartz` 的 `Scheduler`/`TaskEntry` **已经不出界**（排期走宿主通道，§10），那两个结构内部随便改；布局 7 起 `HttpCall`/`HttpDone` 多的那几段也在这一号里——**跨边界的结构体加字段就是抬布局的事**，私有与否不看；布局 8 起 `HostBridge` 多一条会话展示板通道（`ViewSpec`，§14.3），那张表的字段布局同样不出界；布局 9 起 `PluginMeta` 多一项 `group_scoped`（§6），插件不写就是默认的 `true`；布局 10 起 `HostBridge` 多一条字体通道（`fonts`，§7），随包字体字节由宿主常驻一份借给各 dll——**插件源码不用改，但必须随框架重编** |
+| 符号布局版本 | `arona::plugin::abi::ABI_LAYOUT`（当前 11） | 四个导出符号的签名或插件可见类型的布局发生变化时，新旧版本不可混用。布局 6 将定时任务排期移入宿主（§10），布局 7 调整 HTTP 回调，布局 8 加入会话展示板（§14.3），布局 9 加入 `PluginMeta::group_scoped`（§6），布局 10 加入字体通道（§7），布局 11 调整群授权配置和 OneBot 连接接口。 |
 | rustc 版本与 host 三件套 | 两边各自 `rustc -vV` 的 `release` / `host` 两行 | `dyn Trait` 胖指针布局、泛型单态化产物可能对不上 |
 | 目标三元组 + profile + CRT 链接方式 | `TARGET` / `PROFILE` / `crt-static` | debug 与 release 混编会炸；两套 MSVC 运行库会各自分配释放内存 |
 | 除 `gui`/`default` 外的 feature 集合 | `CARGO_FEATURE_*` | 两边看到的 `Framework` / `PluginContext` 不是同一个结构 |
@@ -1902,7 +1892,7 @@ rustc/1.98.0|host/x86_64-pc-windows-msvc|target/x86_64-pc-windows-msvc|profile/r
 ### 发布插件时必须写明的三件事
 
 ```
-适用于 Arona-rs 1.6.5（符号布局 10）
+适用于 Arona-rs 1.7.0（符号布局 11）
 构建工具链：rustc 1.98.0，x86_64-pc-windows-msvc，--release，crt-static
 下载后放进 <框架运行目录>/plugins/<你的id>/，重启框架
 ```
@@ -1910,7 +1900,7 @@ rustc/1.98.0|host/x86_64-pc-windows-msvc|target/x86_64-pc-windows-msvc|profile/r
 Linux 版把第二行换成那台机器自己的三元组（形如 `x86_64-unknown-linux-gnu`、`crt-static/0`）：
 
 ```
-适用于 Arona-rs 1.6.5（符号布局 10）
+适用于 Arona-rs 1.7.0（符号布局 11）
 构建工具链：rustc 1.98.0，x86_64-unknown-linux-gnu，--release
 下载后放进 <框架运行目录>/plugins/<你的id>/，重启框架
 ```

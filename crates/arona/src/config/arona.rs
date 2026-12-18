@@ -1,6 +1,6 @@
 //! arona 框架业务配置（`config/arona.yml`）
 //!
-//! 本文件只管 [`AronaConfig`] 的字段所对应的那几项顶层键（键名以 [`generic_top_keys`] 现取的为准，
+//! 本文件只管 [`AronaConfig`] 的字段所对应的那几项顶层键（键名以 `generic_top_keys` 现取的为准，
 //! 不在注释里另抄一份）。功能插件的配置不住这里——每个插件各有一份 `config/<插件>/arona.yml`，
 //! 由 [`super::plugin_config`] 负责生成模板、加载与热重载。
 //! 插件在 install 阶段用 [`register_section`] 登记自己那几块配置（带上自己的插件 id），
@@ -92,10 +92,44 @@ impl Default for ChatLogSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupMode {
+    All,
+    Whitelist,
+    Blacklist,
+}
+
+impl GroupMode {
+    pub fn allows(self, group: i64, allowed: &[i64], blocked: &[i64]) -> bool {
+        match self {
+            Self::All => true,
+            Self::Whitelist => allowed.contains(&group),
+            Self::Blacklist => !blocked.contains(&group),
+        }
+    }
+}
+
+impl AronaConfig {
+    pub fn mode(&self) -> GroupMode {
+        self.group_mode.unwrap_or(if self.groups.is_empty() {
+            GroupMode::All
+        } else {
+            GroupMode::Whitelist
+        })
+    }
+
+    pub fn allows_group(&self, group: i64) -> bool {
+        self.mode()
+            .allows(group, &self.groups, &self.blocked_groups)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AronaConfig {
-    /// 允许响应的群号列表，留空表示响应所有群
+    pub group_mode: Option<GroupMode>,
+    pub blocked_groups: Vec<i64>,
     pub groups: Vec<i64>,
     /// 管理员 QQ 号列表
     pub managers: Vec<i64>,
@@ -359,13 +393,6 @@ fn read_text(path: &Path) -> std::io::Result<String> {
     Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
-fn write_text(path: &Path, content: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, content)
-}
-
 /// 框架自身认识的顶层键（除这些之外的顶层键交给插件配置区/未知键逻辑处理）。
 ///
 /// 名单问 `AronaConfig` 的序列化器要，不手抄：`disabled_features` 那一轮就是加了字段忘了加键，
@@ -403,20 +430,19 @@ pub fn load_in(
     if !file.exists() {
         // 1) 旧后缀 arona.yaml 已存在则迁移
         let old_arona = file.parent().map(|p| p.join("arona.yaml"));
-        if let Some(old) = old_arona {
-            if old.exists() {
-                if let Ok(config) = parse_in(framework, &old) {
-                    save(file, &config).map_err(|e| format!("写入 arona.yml 失败: {e}"))?;
-                    crate::runtime::log::info(format!(
-                        "[Arona] 检测到旧版 arona.yaml，已迁移到 {}",
-                        file.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                    return Ok(config);
-                }
-            }
+        if let Some(old) = old_arona
+            && old.exists()
+        {
+            let config = parse_in(framework, &old)?;
+            save(file, &config).map_err(|e| format!("写入 arona.yml 失败: {e}"))?;
+            crate::runtime::log::info(format!(
+                "[Arona] 检测到旧版 arona.yaml，已迁移到 {}",
+                file.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            return Ok(config);
         }
         // 2) 从旧 onebot.yml/yaml 迁移 groups/managers（插件配置区同样搬进各自的文件）
-        let legacy = read_legacy_from_onebot(framework, file);
+        let legacy = read_legacy_from_onebot(file)?;
         let config = AronaConfig {
             groups: legacy
                 .as_ref()
@@ -446,7 +472,7 @@ fn parse_in(framework: &crate::framework::Framework, file: &Path) -> Result<Aron
     let registered = registry.keys();
     let mut moved: Vec<String> = Vec::new();
     if let Some(map) = value.as_mapping() {
-        for (key, val) in map {
+        for key in map.keys() {
             let Some(name) = key.as_str() else { continue };
             if generic_top_keys().contains(name) {
                 continue;
@@ -454,9 +480,7 @@ fn parse_in(framework: &crate::framework::Framework, file: &Path) -> Result<Aron
                 crate::runtime::log::warning(format!(
                     "arona.yml 的「{name}」已移动到 onebot.yml（本项已忽略），请在 onebot.yml 里设置，或用管理面板「OneBot 连接」页的「发送设置」勾选"
                 ));
-            } else if let Some(owner) = registry.owner(name) {
-                // 旧版把插件配置写在框架 arona.yml 顶层：交给插件配置模块搬进它自己的文件
-                framework.configs().absorb_legacy(name, val.clone(), &owner);
+            } else if registry.owner(name).is_some() {
                 moved.push(name.to_string());
             } else {
                 crate::runtime::log::warning(format!(
@@ -473,6 +497,8 @@ fn parse_in(framework: &crate::framework::Framework, file: &Path) -> Result<Aron
     }
     // 搬完就把本文件里的插件键清掉：留着下次加载还会再“迁移”一遍，用户也看不出改哪
     if !moved.is_empty() {
+        super::backup_legacy(file, &text)?;
+        framework.configs().migrate_sections(&text)?;
         save(file, &config).map_err(|e| format!("重写 arona.yml 失败: {e}"))?;
         crate::runtime::log::info(format!(
             "arona.yml 里的插件配置区（{}）已搬进各自 config/<插件>/arona.yml",
@@ -483,14 +509,15 @@ fn parse_in(framework: &crate::framework::Framework, file: &Path) -> Result<Aron
 }
 
 pub fn save(file: &Path, config: &AronaConfig) -> std::io::Result<()> {
-    write_text(file, &template(config))
+    super::save_yaml::<AronaConfig>(file, &template(config))
 }
 
 pub fn default_file() -> std::path::PathBuf {
     crate::runtime::paths::default_arona_file()
 }
 
-#[derive(Default)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct LegacyExtra {
     groups: Vec<i64>,
     managers: Vec<i64>,
@@ -498,11 +525,8 @@ struct LegacyExtra {
 
 /// 旧版 onebot.yml 中可能存在的业务字段：迁移框架的 groups/managers；
 /// 已登记插件配置区的同名顶层键交给插件配置模块接管
-fn read_legacy_from_onebot(
-    framework: &crate::framework::Framework,
-    arona_file: &Path,
-) -> Option<LegacyExtra> {
-    let parent = arona_file.parent()?;
+fn read_legacy_from_onebot(arona_file: &Path) -> Result<Option<LegacyExtra>, String> {
+    let parent = arona_file.parent().unwrap_or(Path::new("."));
     let new_file = parent.join("onebot.yml");
     let onebot = if new_file.exists() {
         new_file
@@ -510,31 +534,12 @@ fn read_legacy_from_onebot(
         parent.join("onebot.yaml")
     };
     if !onebot.exists() {
-        return None;
+        return Ok(None);
     }
-    let text = read_text(&onebot).ok()?;
-    let value: Value = serde_yaml::from_str(&text).ok()?;
-    let map = value.as_mapping()?;
-    let mut extra = LegacyExtra::default();
-    if let Some(groups) = map
-        .get("groups")
-        .and_then(|v| serde_yaml::from_value::<Vec<i64>>(v.clone()).ok())
-    {
-        extra.groups = groups;
-    }
-    if let Some(managers) = map
-        .get("managers")
-        .and_then(|v| serde_yaml::from_value::<Vec<i64>>(v.clone()).ok())
-    {
-        extra.managers = managers;
-    }
-    let registry = framework.sections();
-    for key in registry.keys() {
-        if let (Some(val), Some(owner)) = (map.get(&key), registry.owner(&key)) {
-            framework.configs().absorb_legacy(&key, val.clone(), &owner);
-        }
-    }
-    Some(extra)
+    let text = read_text(&onebot).map_err(|err| err.to_string())?;
+    serde_yaml::from_str(&text)
+        .map(Some)
+        .map_err(|err| format!("读取旧群配置失败：{err}"))
 }
 
 /// 生成带注释的模板文本（只含框架自身的项；插件配置在 config/<插件>/arona.yml）
@@ -544,8 +549,15 @@ fn template(config: &AronaConfig) -> String {
     out.push_str("# 框架启动时读本文件，改完保存即自动热重载。\n");
     out.push_str("# 本文件只放框架自身的项：授权、黑名单、分群开关、插件开关、全局功能开关与聊天记录缓存。\n");
     out.push_str("# OneBot 协议连接配置见同目录 onebot.yml；功能插件的配置在各自的 config/<插件>/arona.yml。\n\n");
-    out.push_str("# 允许响应的群号列表，留空表示响应所有群\n");
+    out.push_str("# group_mode 可用 all、whitelist、blacklist。省略时 groups 为空表示全部响应。\n");
+    if let Some(mode) = config.group_mode {
+        out.push_str(&format!(
+            "group_mode: {}\n",
+            serde_yaml::to_string(&mode).unwrap().trim()
+        ));
+    }
     out.push_str(&format!("groups: {:?}\n", config.groups));
+    out.push_str(&format!("blocked_groups: {:?}\n", config.blocked_groups));
     out.push_str("# 管理员 QQ 号列表，可执行管理命令\n");
     out.push_str(&format!("managers: {:?}\n", config.managers));
     out.push('\n');

@@ -6,7 +6,7 @@
 //! 全局静态量（`Framework::global()`、日志 sink、任务表）。若插件用裸 `tokio::spawn`
 //! 或自行 `arona::plugin::manager()`，写的就是 dll 自己那份表，宿主看不见——静默失效。
 //! 因此本框架的契约是：装载 dll 后，宿主第一时间把自己的**进程默认实例、日志出口、
-//! tokio 句柄、HTTP 代发入口**通过 [`HostBridge`] 交回插件（[`export_arona_plugin!`] 生成的
+//! tokio 句柄、HTTP 代发入口**通过 [`HostBridge`] 交回插件（[`crate::export_arona_plugin!`] 生成的
 //! `arona_plugin_host` 符号），插件里那一份静态状态当场改指宿主。此后插件无论走
 //! [`PluginContext`](super::PluginContext) 还是走 `arona::quartz::*` 这类自由函数，
 //! 读写的都是宿主真正在跑的那套表——跨边界传递的 `Arc<dyn AronaPlugin>`
@@ -21,12 +21,12 @@
 //!
 //! | 符号 | 签名 | 作用 |
 //! | --- | --- | --- |
-//! | `arona_plugin_abi` | `extern "C" fn() -> u64` | 符号布局版本 + 编译期框架契约版本 |
+//! | `arona_plugin_abi` | `extern "C" fn() -> u64` | 符号布局版本（高 32 位） |
 //! | `arona_plugin_toolchain` | `extern "C" fn() -> *const u8` | 以 NUL 结尾的工具链指纹 |
 //! | `arona_plugin_host` | `extern "C" fn(*const HostBridge) -> u8` | 接受宿主的上行通道，0 才算成功 |
 //! | `arona_plugin_new` | `extern "C" fn() -> *const dyn AronaPlugin` | 造实例，交出唯一一份强引用 |
 //!
-//! 插件作者不需要手写它们，一行 [`export_arona_plugin!`] 就够。
+//! 插件作者可用 [`crate::export_arona_plugin!`] 生成这些符号。
 
 use std::ffi::c_void;
 use std::os::raw::c_char;
@@ -56,6 +56,7 @@ use std::os::raw::c_char;
 ///     arona，各自 `fs::read` 就是各自 11 MB×档，三个出图插件加面板要四份；这条通道把它收成一份。
 ///     插件侧源码不用改（`runtime::text` 内部改指借来的字节），但**必须重编**——布局 9 的 dll
 ///     读不到这个新字段，装载那一步会拒。
+/// 11 = 调整群授权配置结构和 OneBot 连接接口，插件需要与 Arona-rs 1.7.0 一同重编。
 ///
 /// **别以为改了 `HostBridge` 才算改 ABI**：[`HostBridge::framework`] 交出去的是擦成
 /// `*const c_void` 的实例指针，插件 dll 里那份框架代码按**它自己编译期的字段偏移**去读这个
@@ -64,7 +65,7 @@ use std::os::raw::c_char;
 /// 句柄去调自己那份 bundled sqlite）。所以 `Framework` 的字段序本身就是 ABI 的一部分，
 /// 动它必须抬这个版本号。同理，插件直接读的任何 `pub` 结构体/枚举（新变体、加字段、
 /// 改字段类型）也一样要抬，哪怕宿主侧的签名一个字都没动。
-pub const ABI_LAYOUT: u32 = 10;
+pub const ABI_LAYOUT: u32 = 11;
 
 /// 装载器名（写进 `plugins/<id>/plugin.yml` 的 `loader:` 与 GUI 插件列表）
 pub const DYNAMIC_LOADER: &str = "dynamic";
@@ -82,7 +83,7 @@ pub const ENTRY_SYMBOL: &str = "arona_plugin_new";
 pub const HOST_ACCEPTED: u8 = 0;
 
 /// 编译本 crate 所用工具链的指纹，由 `crates/arona/build.rs` 注入。
-/// 插件通过 [`export_arona_plugin!`] 原样上报，宿主按字符串全等比对。
+/// 插件通过 [`crate::export_arona_plugin!`] 原样上报，宿主按字符串全等比对。
 pub const TOOLCHAIN_FINGERPRINT: &str = env!("ARONA_ABI_FINGERPRINT");
 
 /// [`TOOLCHAIN_FINGERPRINT`] 的 C 字符串版本：末尾多一个 NUL。
@@ -370,7 +371,7 @@ pub struct HostBridge {
     /// 按自己编译期的偏移去动宿主的表。所以这张表的字段布局同样不出边界。
     pub views: Views,
     /// 把随包中文字体的字节借给这个 dll（面向插件的封装见 [`crate::runtime::text`]，
-    /// 宿主侧实现在 [`crate::runtime::assets::host_font_bytes`]）。
+    /// 宿主侧实现在 `crate::runtime::assets::host_font_bytes`）。
     ///
     /// 为什么走通道而不是让 dll 自己去读：每个 dll 静态链接自己那份 arona，`static` 缓存各自一份，
     /// 各自 `fs::read` 就是各自 11 MB 量级的常驻——三个出图插件加面板要四份。字节由宿主读一次、
@@ -378,7 +379,7 @@ pub struct HostBridge {
     pub fonts: Fonts,
 }
 
-/// [`export_arona_plugin!`] 生成的 `arona_plugin_host` 的实现：把插件里的
+/// [`crate::export_arona_plugin!`] 生成的 `arona_plugin_host` 的实现，把插件里的
 /// 进程默认实例、日志出口、tokio 句柄、HTTP 代发入口一次性改指宿主。必须在造实例之前调用。
 ///
 /// 返回 0 表示接管完成；非 0 表示失败（宿主据此拒载），因为「各持一份状态」的插件
@@ -471,49 +472,20 @@ where
 mod tests {
     use super::*;
 
-    /// `HostBridge` 要跨 dll 边界传给插件，字段数量与顺序本身就是 ABI 的一部分：
-    /// 布局漂了（多一个字段、忘了 `repr(C)`）宿主就会按错位的方式取函数指针。
     #[test]
-    fn host_bridge_is_exactly_seven_function_pointers() {
+    fn smoke_host_bridge_and_payload_layouts() {
         use std::mem::{align_of, size_of};
-        assert_eq!(size_of::<HostBridge>(), 7 * size_of::<usize>());
-        assert_eq!(align_of::<HostBridge>(), align_of::<usize>());
-    }
-
-    /// 借出去的字体形状也是 ABI：三对「指针 + 长度/指针」共六个字，漂一位 dll 就会
-    /// 把粗体的长度当常规的路径指针用。
-    #[test]
-    fn font_bytes_is_six_words() {
-        const WORD: usize = std::mem::size_of::<usize>();
-        assert_eq!(std::mem::size_of::<FontBytes>(), 6 * WORD);
-        assert_eq!(std::mem::align_of::<FontBytes>(), WORD);
-    }
-
-    /// 展示板上报也是 ABI：`op` 是 u32，后面跟着指针所以要补满一个字，其余三个字段各占一个字。
-    #[test]
-    fn view_spec_is_four_words() {
-        const WORD: usize = std::mem::size_of::<usize>();
-        assert_eq!(std::mem::size_of::<ViewSpec>(), 4 * WORD);
-        assert_eq!(std::mem::align_of::<ViewSpec>(), WORD);
-    }
-
-    /// 任务描述也是 ABI：`op` 与 `kind` 两个 u32 凑满一个字，其余七个字段各占一个字。
-    /// 少一个、多一个或者漂了 `repr(C)`，宿主读到的就是错位的回调指针——那比读错整数严重得多。
-    #[test]
-    fn job_spec_is_eight_words() {
-        const WORD: usize = std::mem::size_of::<usize>();
-        assert_eq!(std::mem::size_of::<JobSpec>(), 8 * WORD);
-        assert_eq!(std::mem::size_of::<JobInfo>(), 4 * WORD);
-    }
-
-    /// 请求描述也是 ABI：两个 u8 凑满一个字，其余字段各占一个字，末尾的 `want_headers`
-    /// 自己占一个字（它前面是 u64，对齐到不了隔壁）。
-    /// 少一个、多一个或者漂了 `repr(C)`，宿主读到的就是错位的数据。
-    #[test]
-    fn http_call_is_thirteen_words() {
-        use std::mem::size_of;
-        assert_eq!(size_of::<HttpCall>(), 13 * size_of::<usize>());
-        assert_eq!(size_of::<HttpPair>(), 4 * size_of::<usize>());
+        const WORD: usize = size_of::<usize>();
+        assert_eq!(size_of::<HostBridge>(), 7 * WORD, "HostBridge");
+        assert_eq!(size_of::<FontBytes>(), 6 * WORD, "FontBytes");
+        assert_eq!(size_of::<ViewSpec>(), 4 * WORD, "ViewSpec");
+        assert_eq!(size_of::<JobSpec>(), 8 * WORD, "JobSpec");
+        assert_eq!(size_of::<JobInfo>(), 4 * WORD, "JobInfo");
+        assert_eq!(size_of::<HttpCall>(), 13 * WORD, "HttpCall");
+        assert_eq!(size_of::<HttpPair>(), 4 * WORD, "HttpPair");
+        assert_eq!(align_of::<HostBridge>(), align_of::<usize>(), "HostBridge");
+        assert_eq!(align_of::<FontBytes>(), WORD, "FontBytes");
+        assert_eq!(align_of::<ViewSpec>(), WORD, "ViewSpec");
     }
 
     /// 空通道必须被拒收：接管失败还继续装配，插件就会把状态写进自己那份空表里，
@@ -632,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn check_abi_rejects_each_mismatch() {
+    fn smoke_check_abi_rejects_each_mismatch() {
         let mine = TOOLCHAIN_FINGERPRINT.to_string();
         assert!(check_abi(pack_abi(ABI_LAYOUT), &mine).is_ok());
         assert!(

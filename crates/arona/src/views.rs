@@ -24,7 +24,7 @@
 //! ```
 //!
 //! 分隔符是制表符与换行——这两样都不会出现在给人看的名字里。真正会混进名字的别的控制字符（以及
-//! NUL，那会让 C 字符串直接截断）由插件侧的 [`sanitize`] 在拼串之前统一换掉，宿主读的时候就不再
+//! NUL，那会让 C 字符串直接截断）由插件侧的 `sanitize` 在拼串之前统一换掉，宿主读的时候就不再
 //! 需要猜。条目为空的那一行表示"这一档现在没东西"，仍然算一行。
 
 use crate::plugin::abi::{VIEW_CLEAR, VIEW_CLEAR_PLUGIN, VIEW_PUBLISH, ViewSpec, Views};
@@ -35,7 +35,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 
 /// 展示板里的一行：给人看的标题，加上归在它名下的条目。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ViewRow {
     pub label: String,
     pub items: Vec<String>,

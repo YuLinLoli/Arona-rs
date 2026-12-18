@@ -394,7 +394,7 @@ impl Typeface {
         &self.regular
     }
 
-    /// 有没有真的粗体那一档（没有的话 [`Self::face(true)`] 会退回常规，
+    /// 有没有真的粗体那一档（没有的话 [`Self::face`] 在请求粗体时会退回常规，
     /// 想要假粗的插件得自己叠）
     pub fn has_bold(&self) -> bool {
         self.bold.is_some()
@@ -432,7 +432,7 @@ const CANDIDATES: &[(&str, Option<&str>)] = &[
 /// 字面取哪一份，三级：配置指定 > 框架随包那份（安装目录 `fonts/`，见
 /// [`crate::runtime::assets::cjk_font`]）> 系统候选。
 ///
-/// 中间那级让 GUI 与所有出图插件用上同一套字，观感因此不随"这台机器装了什么字体"漂。
+/// 中间那级让所有出图插件使用同一套字，避免因系统字体不同而改变排版。
 /// 配置里两档用 `;` 或 `,` 分隔；每一档可以先当路径用，再到 `extra_folders` 里按文件名找。
 pub fn resolve(configured: &str, extra_folders: &[PathBuf]) -> Result<FaceKey, String> {
     let configured = configured.trim();

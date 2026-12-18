@@ -19,7 +19,7 @@ pub struct OneBotMessageSender {
 /// 每次发送时从注册表取首个可用连接的发送器（对应 AronaStandalone 设置的 RuntimeServices.messageSender）
 pub struct DeferredMessageSender {
     pub registry: Arc<ConnectionRegistry>,
-    pub self_id: i64,
+    pub application: std::sync::Weak<super::OneBotApplication>,
 }
 
 impl MessageSender for OneBotMessageSender {
@@ -41,7 +41,10 @@ impl MessageSender for DeferredMessageSender {
         message: OutgoingMessage,
     ) -> BoxFuture<'a, MessageReceipt> {
         let registry = self.registry.clone();
-        let self_id = self.self_id;
+        let self_id = self
+            .application
+            .upgrade()
+            .map_or(0, |app| app.business.self_id());
         Box::pin(async move {
             let connection = registry.first();
             send_via(connection, self_id, target, message).await
@@ -81,9 +84,8 @@ async fn send_via(
             segments: rest,
             revoke_after_millis: None,
         };
-        match &connection {
-            Some(conn) => receipt = send_normal(conn.clone(), target, &plain).await,
-            None => {}
+        if let Some(conn) = &connection {
+            receipt = send_normal(conn.clone(), target, &plain).await;
         }
     }
     if !nodes.is_empty() {

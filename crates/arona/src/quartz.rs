@@ -245,7 +245,7 @@ impl TaskEntry {
     ///
     /// 表是按任务名长的，而延时任务的名字通常带着消息号，于是**每排一次就在表里留下一个
     /// `TaskEntry`**，连它 `run` 闭包里握着的东西一起不退——长跑几天就是几百 MB 的那个形状。
-    /// 判完由 [`Scheduler::register`] 那次写锁顺手清扫，条目自己不动表。
+    /// 判完由 `Scheduler::register_with` 那次写锁顺手清扫，条目自己不动表。
     ///
     /// 为什么不叫任务自己从表里摘掉：那要么给 `TaskEntry` 加一个指回表的字段，要么把表包进
     /// `Arc`——两者都改了插件 dll 会直接读的结构体布局。dll 里编译着框架同一份源码的**另一份**
@@ -331,6 +331,9 @@ impl TaskEntry {
         });
         self.end_fire(seq);
         if outcome.is_ok() {
+            if let Some(health) = &self.health {
+                health.record_success(&self.group);
+            }
             return false;
         }
         crate::runtime::log::error(format!(
@@ -347,8 +350,7 @@ impl TaskEntry {
     fn schedule_cycle(self: &Arc<Self>) {
         let entry = self.clone();
         let name = self.name.clone();
-        // 走进程登记的运行时：GUI 主线程上重新装配插件时（停用→启用）这里没有上下文，
-        // 裸 tokio::spawn 会当场 panic「there is no reactor running」
+        // 重新装配插件时当前线程可能没有插件的 Tokio 上下文，统一用宿主登记的句柄投递。
         if crate::runtime::reactor::spawn(async move {
             loop {
                 let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1106,6 +1108,34 @@ fn host_job_op(spec: &JobSpec) -> i64 {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use tokio::sync::{Notify, mpsc};
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn smoke_successful_job_resets_consecutive_panics() {
+        let host = crate::framework::Framework::new();
+        let attempts = AtomicUsize::new(0);
+        let task = host.jobs().register_with(
+            "alternating",
+            "recovering",
+            TaskKind::SingleAt {
+                ts_ms: i64::MAX / 2,
+            },
+            Arc::new(move || {
+                if attempts.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+                    panic!("expected");
+                }
+            }),
+            None,
+        );
+        for _ in 0..6 {
+            assert!(task.invoke());
+            assert_eq!(host.health().failures("recovering"), 1);
+            assert!(!task.invoke());
+            assert_eq!(host.health().failures("recovering"), 0);
+        }
+        host.jobs().remove("alternating");
+    }
 
     /// 排定时刻与实际触发时刻的偏差。服务器上出现过「8:00 的推送 8:24 才发」与
     /// 「23:00 的预警 23:32 才发」，先钉住调度器本身准不准。
@@ -1113,33 +1143,35 @@ mod tests {
     async fn single_at_fires_on_the_scheduled_moment() {
         let framework = crate::framework::Framework::new();
         let base = chrono::Utc::now().timestamp_millis();
-        let drift = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
-        for step in 1..=3i64 {
-            let at = base + step * 1_200;
-            let sink = drift.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let offsets = [400, 800, CANCEL_POLL_MS + 200];
+        for (step, offset) in offsets.into_iter().enumerate() {
+            let at = base + offset;
+            let sink = tx.clone();
             framework.jobs().create_single_at(
                 at,
                 &format!("QuartzProbe{step}"),
                 "QuartzProbePlugin",
                 Arc::new(move || {
-                    sink.lock()
-                        .unwrap()
-                        .push(chrono::Utc::now().timestamp_millis() - at);
+                    let _ = sink.send((step, chrono::Utc::now().timestamp_millis() - at));
                 }),
             );
         }
-        tokio::time::sleep(Duration::from_millis(5_000)).await;
-        let got = drift.lock().unwrap().clone();
-        println!("单次任务偏差(ms) = {got:?}");
-        assert_eq!(got.len(), 3, "三个单次任务只触发了 {} 个", got.len());
-        for d in &got {
-            assert!(d.abs() < 300, "单次任务比排定时刻偏了 {d} ms");
+        let mut seen = [false; 3];
+        for _ in offsets {
+            let (step, drift) = timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("单次任务未按时触发")
+                .unwrap();
+            assert!(!seen[step], "任务 {step} 重复触发");
+            seen[step] = true;
+            assert!(drift.abs() < 300, "任务 {step} 比排定时刻偏了 {drift} ms");
         }
     }
 
     /// 分段睡**不许**把每段的唤醒延迟累进迟到时间。
     ///
-    /// 上面那条用例只等 1.2~3.6 秒（一段一秒，也就 1~4 段），所以「按段数线性累积晚量」这种
+    /// 上面那条用例只等一两段，所以「按段数线性累积晚量」这种
     /// 错法它照不出来——服务器上是 8:00 的推送 8:09 才动身、更早那版甚至 8:24，而这几条用例全绿。
     /// 这里排一次 180 段之后的任务，本机实测：扣步长的写法偏 **1727 ms**（每段 9.6 ms，正好是
     /// 一晚攒出十几分钟的那个量级），按挂钟重算偏 **3 ms**。慢，所以默认跳过。
@@ -1174,25 +1206,25 @@ mod tests {
     /// 表里却留一条状态正常、永远不会再触发的僵尸任务。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn panicking_job_keeps_being_scheduled() {
-        static FIRES: AtomicUsize = AtomicUsize::new(0);
+        let first = AtomicBool::new(true);
+        let recovered = Arc::new(Notify::new());
+        let signal = recovered.clone();
         let framework = crate::framework::Framework::new();
         framework.jobs().create_repeat(
             1,
             "QuartzPanicJob",
             "QuartzPanicPlugin",
-            Arc::new(|| {
-                if FIRES.fetch_add(1, Ordering::SeqCst) == 0 {
+            Arc::new(move || {
+                if first.swap(false, Ordering::SeqCst) {
                     panic!("任务炸弹");
                 }
+                signal.notify_one();
             }),
         );
-        // 首次立即触发（这次炸），1 秒后还应再来一次
-        tokio::time::sleep(Duration::from_millis(1_600)).await;
+        timeout(Duration::from_secs(3), recovered.notified())
+            .await
+            .expect("panic 之后调度循环不该消失");
         framework.jobs().remove("QuartzPanicJob");
-        assert!(
-            FIRES.load(Ordering::SeqCst) >= 2,
-            "panic 之后调度循环不该消失，实际触发 {FIRES:?}"
-        );
     }
 
     /// 取消必须**即时**生效，不能等下一次触发才醒。
@@ -1203,16 +1235,7 @@ mod tests {
     /// 量的正是放手的时刻，而不是有没有响过。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn canceled_task_releases_its_job_at_once() {
-        struct Watchdog(std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>);
-        impl Drop for Watchdog {
-            fn drop(&mut self) {
-                if let Some(tx) = self.0.get_mut().unwrap().take() {
-                    let _ = tx.send(());
-                }
-            }
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let watch = Watchdog(std::sync::Mutex::new(Some(tx)));
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let framework = crate::framework::Framework::new();
         // 一小时一跳：取消不即时生效的话，这条要再挂一个小时才放手
         framework.jobs().create_repeat(
@@ -1220,14 +1243,19 @@ mod tests {
             "QuartzCancelNow",
             "QuartzCancelPlugin",
             Arc::new(move || {
-                let _ = &watch;
+                let _ = tx.send(());
             }),
         );
         // 先确认循环真跑起来了（首次立即触发），否则下面的断言会空过
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            timeout(Duration::from_secs(3), rx.recv()).await.unwrap(),
+            Some(())
+        );
         assert!(framework.jobs().remove("QuartzCancelNow"));
-        rx.recv_timeout(std::time::Duration::from_secs(3))
-            .expect("取消之后 3 秒内没放掉任务闭包——取消仍然要等到下一次触发");
+        let next = timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("取消之后 3 秒内没放掉任务闭包");
+        assert_eq!(next, None, "取消后重复触发");
     }
 
     /// 单次任务触发完就是一次排期清扫的当口：跑完的那格要被收掉，刚排上的那格不许被误收。
@@ -1237,9 +1265,9 @@ mod tests {
     /// **每延一次时表里就长一格**——长跑几天攒出几百 MB 就是这条，跟热重载无关。
     /// 清扫放在 `register` 里而不是让条目自己摘自己：后者要么给 `TaskEntry` 加一个指回表的字段、
     /// 要么把表包进 `Arc`，两者都改了插件 dll 会直接读的结构体布局，旧 dll 排的任务会在新宿主里全落空。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn a_single_shot_task_is_swept_by_the_next_registration() {
-        let fired = Arc::new(AtomicBool::new(false));
+        let fired = Arc::new(Notify::new());
         let flag = fired.clone();
         let scheduler = Scheduler::default();
         scheduler.create_delay(
@@ -1247,18 +1275,16 @@ mod tests {
             "QuartzOnceJob",
             "QuartzOncePlugin",
             Arc::new(move || {
-                flag.store(true, Ordering::SeqCst);
+                flag.notify_one();
             }),
         );
         assert!(
             scheduler.exists("QuartzOnceJob"),
             "登记之后表里就该有这一格"
         );
-        tokio::time::sleep(Duration::from_millis(1_600)).await;
-        assert!(
-            fired.load(Ordering::SeqCst),
-            "延时任务压根没触发，这条测试就成了空过"
-        );
+        timeout(Duration::from_secs(3), fired.notified())
+            .await
+            .expect("延时任务未触发");
         // 再排一条：这一趟 register 会把跑完的那格收掉
         scheduler.create_delay(
             60,

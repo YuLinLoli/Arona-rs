@@ -4,7 +4,7 @@ use std::sync::Arc;
 ///
 /// 两个维度各有一档降级：着色器编译器先降（随包 DXC → 系统 FXC），后端范围再降
 /// （DX12/Vulkan → 含 GL 的全部后端）。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum WgpuFlavor {
     /// DX12/Vulkan + 随程序附带的 DXC（最优：显卡渲染 + 最快最新的着色器编译器）
     Dxc,
@@ -28,43 +28,23 @@ impl WgpuFlavor {
     }
 }
 
-/// 一次渲染后端的尝试
-pub(super) struct RendererAttempt {
-    pub(super) name: &'static str,
-    pub(super) renderer: eframe::Renderer,
-    pub(super) flavor: WgpuFlavor,
-    /// 是否要先启用随程序附带的软件 OpenGL(Mesa llvmpipe)，再交给 glow 渲染
-    pub(super) softgl: bool,
+/// 每个面板进程只接收一个后端。核心和面板使用同一份定义。
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum Backend {
+    Glow,
+    Mesa,
+    Wgpu(WgpuFlavor),
 }
 
-impl RendererAttempt {
-    /// 硬件 OpenGL（显卡驱动自带的 ICD）
-    fn glow() -> RendererAttempt {
-        RendererAttempt {
-            name: "glow(OpenGL)",
-            renderer: eframe::Renderer::Glow,
-            // glow 不读 wgpu 配置，给个不影响结果的档位
-            flavor: WgpuFlavor::Fxc,
-            softgl: false,
-        }
-    }
-
-    /// 软件 OpenGL：Mesa llvmpipe 用 CPU 把界面画出来（服务器/无显卡机器的保命方案）
-    fn softgl() -> RendererAttempt {
-        RendererAttempt {
-            name: "glow(软件 OpenGL llvmpipe)",
-            renderer: eframe::Renderer::Glow,
-            flavor: WgpuFlavor::Fxc,
-            softgl: true,
-        }
-    }
-
-    fn wgpu(name: &'static str, flavor: WgpuFlavor) -> RendererAttempt {
-        RendererAttempt {
-            name,
-            renderer: eframe::Renderer::Wgpu,
-            flavor,
-            softgl: false,
+impl Backend {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Glow => "glow(OpenGL)",
+            Self::Mesa => "glow(软件 OpenGL llvmpipe)",
+            Self::Wgpu(WgpuFlavor::Dxc) => "wgpu(DX12/Vulkan+DXC)",
+            Self::Wgpu(WgpuFlavor::AllBackendsDxc) => "wgpu(全部后端+DXC)",
+            Self::Wgpu(WgpuFlavor::Fxc) => "wgpu(DX12/Vulkan+FXC)",
+            Self::Wgpu(WgpuFlavor::AllBackendsFxc) => "wgpu(全部后端+FXC)",
         }
     }
 }
@@ -74,8 +54,7 @@ impl RendererAttempt {
 /// Windows 的 OpenGL 分两层：`opengl32.dll` 只是转发层，真正的实现由注册表
 /// `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers` 下登记的 ICD 提供。
 /// 该键下没有子键时，`wgl` 只能拿到 GDI 自带的 OpenGL 1.1，egui 必然起不来；
-/// 更麻烦的是实测某些环境下 eframe/glutin 不是返回错误，而是**直接把进程干掉**，
-/// 那样整个渲染兜底链就断了。所以这里先探测一下，能跳过 glow 就跳过。
+/// 某些驱动还会让面板直接闪退，所以先探测一下，能跳过 glow 就跳过。
 fn has_hardware_opengl() -> bool {
     #[cfg(windows)]
     {
@@ -153,18 +132,20 @@ fn has_hardware_opengl() -> bool {
 /// 也没有日志，用户看到的就是「双击没反应」），所以每次尝试都挂看门狗，卡死就换后端，
 /// 看门狗与后端切换逻辑见 [`super::startup`]。
 ///
-/// 可用 `--renderer=glow|wgpu|softgl`（或环境变量 `ARONA_RENDERER`）只试其中一族。
-///
-/// `crash_fallback` 是崩溃看门狗的结论（`startup::guard_first_launch`）：上一份进程被渲染后端
-/// 直接干掉了，这次把 CPU 软件渲染提到最前面，别再在同一个坑里闪退。
-pub(super) fn renderer_candidates(args: &[String], crash_fallback: bool) -> Vec<RendererAttempt> {
+/// 用 `--renderer=glow|wgpu|softgl` 或 `ARONA_RENDERER` 指定后端，硬件失败仍保留 Mesa 兜底。
+pub(super) fn renderer_candidates(args: &[String]) -> Vec<Backend> {
     let requested =
         crate::find_arg(args, "--renderer=").or_else(|| std::env::var("ARONA_RENDERER").ok());
+    let force_cpu = crate::runtime::softgl::requested(args);
     candidates_for(
-        requested.as_deref(),
+        if force_cpu {
+            None
+        } else {
+            requested.as_deref()
+        },
         has_hardware_opengl(),
         crate::runtime::softgl::dir().is_some(),
-        crate::runtime::softgl::requested(args) || crash_fallback,
+        force_cpu,
         bundled_dxc_ready(),
     )
 }
@@ -176,15 +157,12 @@ pub(super) fn candidates_for(
     softgl_available: bool,
     softgl_requested: bool,
     dxc_available: bool,
-) -> Vec<RendererAttempt> {
-    match requested {
+) -> Vec<Backend> {
+    let mut attempts = match requested {
         Some("wgpu") => wgpu_candidates(dxc_available),
-        Some("glow") => vec![glow_candidate(
-            has_hardware_gl,
-            softgl_available,
-            softgl_requested,
-        )],
-        Some("softgl") => vec![RendererAttempt::softgl()],
+        Some("glow") if !has_hardware_gl && softgl_available => vec![Backend::Mesa],
+        Some("glow") => vec![Backend::Glow],
+        Some("softgl") => vec![Backend::Mesa],
         Some(other) => {
             crate::runtime::console::eprint_safe(&format!(
                 "[Arona] 未知渲染后端 {other}（可用 glow / wgpu / softgl），改用自动选择"
@@ -202,33 +180,25 @@ pub(super) fn candidates_for(
             softgl_requested,
             dxc_available,
         ),
+    };
+    if softgl_available && !attempts.contains(&Backend::Mesa) {
+        attempts.push(Backend::Mesa);
     }
+    attempts
 }
 
 /// wgpu 的几种配置，按「从高到低」排：显卡 + 随包 DXC → 显卡 + 系统 FXC → 放开全部后端。
 ///
 /// 没随包 DXC（未运行 scripts/fetch-dxc.ps1，或用户解压时漏了 dll）时直接跳过 DXC 档：
 /// 那种机器上它只会白白多花一次实例创建的时间。
-fn wgpu_candidates(dxc_available: bool) -> Vec<RendererAttempt> {
+fn wgpu_candidates(dxc_available: bool) -> Vec<Backend> {
     let mut attempts = Vec::new();
     if dxc_available {
-        attempts.push(RendererAttempt::wgpu(
-            "wgpu(DX12/Vulkan+DXC)",
-            WgpuFlavor::Dxc,
-        ));
-        attempts.push(RendererAttempt::wgpu(
-            "wgpu(全部后端+DXC)",
-            WgpuFlavor::AllBackendsDxc,
-        ));
+        attempts.push(Backend::Wgpu(WgpuFlavor::Dxc));
+        attempts.push(Backend::Wgpu(WgpuFlavor::AllBackendsDxc));
     }
-    attempts.push(RendererAttempt::wgpu(
-        "wgpu(DX12/Vulkan+FXC)",
-        WgpuFlavor::Fxc,
-    ));
-    attempts.push(RendererAttempt::wgpu(
-        "wgpu(全部后端+FXC)",
-        WgpuFlavor::AllBackendsFxc,
-    ));
+    attempts.push(Backend::Wgpu(WgpuFlavor::Fxc));
+    attempts.push(Backend::Wgpu(WgpuFlavor::AllBackendsFxc));
     attempts
 }
 
@@ -237,19 +207,18 @@ fn wgpu_candidates(dxc_available: bool) -> Vec<RendererAttempt> {
 /// 注意这里**不**把软件 OpenGL 排在 wgpu 前面：没有 OpenGL ICD 的机器未必没有显卡
 /// （实测有 RX 6700 XT 的机器注册表里同样没有 ICD 子键，但 wgpu 用 DX12 只要 1 秒就能
 /// 起来），一上来就用 CPU 软渲染等于白白丢掉显卡。
-/// 真正卡死的场景交给看门狗：wgpu 超过 6 秒还没出窗口就换到软件 OpenGL（见
-/// `startup::spawn_attempt_watchdog`），既不影响有显卡的机器，也不会让服务器一直黑着。
+/// 核心会在 wgpu 首帧超时后跳过余下的 wgpu 配置，直接试软件 OpenGL。
 fn auto_candidates(
     has_hardware_gl: bool,
     softgl_available: bool,
     softgl_requested: bool,
     dxc_available: bool,
-) -> Vec<RendererAttempt> {
+) -> Vec<Backend> {
     let mut attempts = Vec::new();
     if softgl_requested {
-        attempts.push(RendererAttempt::softgl());
+        attempts.push(Backend::Mesa);
     } else if has_hardware_gl {
-        attempts.push(RendererAttempt::glow());
+        attempts.push(Backend::Glow);
     } else if softgl_available {
         crate::runtime::log::info(
             "系统未安装 OpenGL 驱动(ICD)，跳过 glow 硬件后端；先用 wgpu(DX12/WARP)，卡死或失败时自动转用随程序附带的软件 OpenGL(llvmpipe)",
@@ -260,24 +229,7 @@ fn auto_candidates(
         );
     }
     attempts.extend(wgpu_candidates(dxc_available));
-    // 软件 OpenGL 排在最后：wgpu 正常就用显卡，卡死/失败再由看门狗切到它
-    if !has_hardware_gl && !softgl_requested && softgl_available {
-        attempts.push(RendererAttempt::softgl());
-    }
     attempts
-}
-/// 用户显式要求 glow 时的单条候选：没有 ICD 但带了软件 OpenGL 时同样自动改用软渲染，
-/// 否则会像以前那样直接失败（还会浪费一次进程级的 GL 加载）
-fn glow_candidate(
-    has_hardware_gl: bool,
-    softgl_available: bool,
-    softgl_requested: bool,
-) -> RendererAttempt {
-    if softgl_requested || (!has_hardware_gl && softgl_available) {
-        RendererAttempt::softgl()
-    } else {
-        RendererAttempt::glow()
-    }
 }
 
 /// wgpu 后端配置：允许 DX12/Vulkan（含 WARP 软件适配器），用于无显卡驱动 / 服务器环境
@@ -442,10 +394,10 @@ fn select_adapter(
             if surface_ok { "是" } else { "否" },
         ));
         let score = u16::from(rank(info.device_type)) * 10 + u16::from(backend_rank(info.backend));
-        if best_any.map_or(true, |(_, best)| score > best) {
+        if best_any.is_none_or(|(_, best)| score > best) {
             best_any = Some((adapter, score));
         }
-        if surface_ok && best_supported.map_or(true, |(_, best)| score > best) {
+        if surface_ok && best_supported.is_none_or(|(_, best)| score > best) {
             best_supported = Some((adapter, score));
         }
     }
@@ -476,18 +428,17 @@ fn select_adapter(
 mod tests {
     use super::*;
 
-    fn names(attempts: &[RendererAttempt]) -> Vec<&'static str> {
-        attempts.iter().map(|attempt| attempt.name).collect()
+    fn names(attempts: &[Backend]) -> Vec<&'static str> {
+        attempts.iter().map(|attempt| attempt.name()).collect()
     }
 
-    /// 桌面场景：有硬件 OpenGL 时先用硬件 glow（最快），后面才是 wgpu 的各档，不掺软渲染
+    /// 桌面上也要防止 ICD 存在但驱动不可用，保留最后一档软件渲染。
     #[test]
     fn auto_uses_hardware_opengl_first_on_desktop() {
         let attempts = candidates_for(None, true, true, false, true);
         assert_eq!(names(&attempts)[0], "glow(OpenGL)");
-        assert!(!attempts[0].softgl);
-        assert_eq!(attempts.len(), 5, "硬件 glow + wgpu 的四种配置");
-        assert!(attempts.iter().all(|attempt| !attempt.softgl));
+        assert_eq!(attempts.len(), 6);
+        assert!(matches!(attempts.last(), Some(Backend::Mesa)));
     }
 
     /// 随包 DXC 就位：降级链**从高到低** —— 显卡+DXC 打头，系统 FXC 两档在后，
@@ -506,7 +457,7 @@ mod tests {
             ]
         );
         assert!(
-            attempts.last().unwrap().softgl,
+            matches!(attempts.last(), Some(Backend::Mesa)),
             "CPU 软渲染必须排在最后兜底"
         );
     }
@@ -520,7 +471,7 @@ mod tests {
             names(&attempts),
             vec!["wgpu(DX12/Vulkan+FXC)", "wgpu(全部后端+FXC)"]
         );
-        assert!(attempts.iter().all(|attempt| !attempt.softgl));
+        assert!(!attempts.contains(&Backend::Mesa));
     }
 
     /// 显式指定（命令行 --renderer= 或 ARONA_RENDERER）时的候选
@@ -528,26 +479,25 @@ mod tests {
     fn requested_renderer_is_respected() {
         assert_eq!(
             names(&candidates_for(Some("wgpu"), true, true, false, true)).len(),
-            4
+            5
         );
         assert_eq!(
             names(&candidates_for(Some("wgpu"), true, true, false, false)).len(),
-            2
+            3
         );
 
         let softgl = candidates_for(Some("softgl"), true, false, false, true);
         assert_eq!(softgl.len(), 1);
-        assert!(softgl[0].softgl);
+        assert!(softgl[0] == Backend::Mesa);
 
         // --renderer=glow：没有 ICD 但带 softgl 时自动改用软渲染（否则必然失败）
         let glow = candidates_for(Some("glow"), false, true, false, true);
         assert_eq!(glow.len(), 1);
-        assert!(glow[0].softgl);
+        assert!(glow[0] == Backend::Mesa);
 
         // 有硬件 OpenGL 时 --renderer=glow 就是硬件 glow
         let hardware = candidates_for(Some("glow"), true, true, false, true);
-        assert_eq!(hardware.len(), 1);
-        assert!(!hardware[0].softgl);
+        assert!(hardware == [Backend::Glow, Backend::Mesa]);
     }
 
     /// 面板交给 wgpu 的设备描述只许在 `memory_hints` 上偏离 egui 的默认值。
@@ -598,10 +548,10 @@ mod tests {
 
     /// --softgl / ARONA_SOFTGL=1：无论有没有硬件 OpenGL，软渲染都排第一
     #[test]
-    fn softgl_request_always_goes_first() {
+    fn smoke_softgl_request_always_goes_first() {
         let attempts = candidates_for(None, true, true, true, true);
         assert_eq!(names(&attempts)[0], "glow(软件 OpenGL llvmpipe)");
-        assert!(attempts[0].softgl);
+        assert!(attempts[0] == Backend::Mesa);
         assert_eq!(attempts.len(), 5);
     }
 }

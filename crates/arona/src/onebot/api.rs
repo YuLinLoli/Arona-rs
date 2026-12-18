@@ -103,7 +103,7 @@ impl From<Value> for MessagePayload {
     }
 }
 
-/// `Option` 参数：`None` 序列化成 null，由 [`params`] 宏剔除（OneBot 的可选字段不该传 null）
+/// `Option` 参数中的 `None` 序列化成 null，由 `params!` 宏剔除。
 fn opt<T: serde::Serialize>(value: &Option<T>) -> Value {
     match value {
         Some(value) => json!(value),

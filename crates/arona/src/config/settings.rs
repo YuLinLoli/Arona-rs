@@ -7,12 +7,13 @@
 //! （[`Framework::adopt_host`](crate::framework::Framework::adopt_host)），于是插件里的
 //! `/config` 读到、写到的就是宿主真正在用的那份 arona.yml，而不是 dll 里那份永远空着的副本。
 
-use super::arona::AronaConfig;
+use super::arona::{AronaConfig, GroupMode};
 use crate::framework::Framework;
 use crate::runtime::value::{self, ConfigValue};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
 pub struct ConfigField {
@@ -26,7 +27,7 @@ pub struct ConfigField {
 pub const FIELDS: [ConfigField; 2] = [
     ConfigField {
         key: "groups",
-        description: "允许响应的群号列表，留空表示响应所有群",
+        description: "白名单群号，显式白名单模式下清空将停用所有群",
     },
     ConfigField {
         key: "managers",
@@ -35,6 +36,8 @@ pub const FIELDS: [ConfigField; 2] = [
 ];
 
 struct State {
+    read_only: bool,
+    failed_modified: Option<SystemTime>,
     file: Option<PathBuf>,
     config: AronaConfig,
     last_modified: Option<SystemTime>,
@@ -44,6 +47,7 @@ struct State {
 
 /// `config/arona.yml` 的持有者，由 [`Framework`] 实例持有
 pub struct Settings {
+    writer: Mutex<()>,
     state: RwLock<State>,
     /// 回填后，重载/写入的配置才落到**它所属那一套**门控与健康度上（见 [`Settings::attach`]）
     framework: OnceLock<Weak<Framework>>,
@@ -54,7 +58,10 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            writer: Mutex::new(()),
             state: RwLock::new(State {
+                read_only: false,
+                failed_modified: None,
                 file: None,
                 config: AronaConfig::default(),
                 last_modified: None,
@@ -87,7 +94,7 @@ impl Settings {
     /// 返回 Err 表示 arona.yml 本身有问题（调用方负责提示用户，程序仍会按默认配置继续运行）
     pub fn init(self: &Arc<Self>, path: PathBuf) -> Result<(), String> {
         self.state.write().unwrap().file = Some(path);
-        let result = self.reload_inner();
+        let result = self.reload_inner(false);
         if !self.watching.swap(true, Ordering::SeqCst) {
             spawn_watcher(self.clone());
         }
@@ -99,6 +106,15 @@ impl Settings {
         self.state.read().unwrap().config.clone()
     }
 
+    /// 在同一把读锁下取得已生效的配置和它的文件时间，供界面增量刷新。
+    pub(crate) fn with_config<T>(
+        &self,
+        read: impl FnOnce(&AronaConfig, Option<SystemTime>) -> T,
+    ) -> T {
+        let state = self.state.read().unwrap();
+        read(&state.config, state.last_modified)
+    }
+
     /// 配置文件路径
     pub fn config_file(&self) -> Option<PathBuf> {
         self.file()
@@ -106,13 +122,14 @@ impl Settings {
 
     /// 重新从磁盘读取 arona.yml 并同步到运行期配置（热重载路径：失败只记日志、保留当前配置）
     pub fn reload(&self) {
-        if let Err(err) = self.reload_inner() {
+        if let Err(err) = self.reload_inner(false) {
             crate::runtime::log::warning(format!("arona.yml 热重载失败，保留当前配置: {err}"));
         }
     }
 
     /// 重新读取并应用配置；返回 Err 表示文件有问题（此时不会改动运行期配置）
-    fn reload_inner(&self) -> Result<(), String> {
+    fn reload_inner(&self, only_changed: bool) -> Result<(), String> {
+        let writer = self.writer.lock().unwrap();
         let Some(path) = self.file() else {
             return Ok(());
         };
@@ -121,19 +138,50 @@ impl Settings {
         let modified = std::fs::metadata(&path)
             .ok()
             .and_then(|meta| meta.modified().ok());
-        let new_config = super::arona::load_in(&self.host(), &path)?;
-        if let Some(modified) = modified {
-            self.state.write().unwrap().last_modified = Some(modified);
+        if only_changed {
+            let state = self.state.read().unwrap();
+            if modified.is_none()
+                || state.last_modified == modified
+                || state.failed_modified == modified
+            {
+                return Ok(());
+            }
         }
-        self.apply(new_config);
+        let new_config = match super::arona::load_in(&self.host(), &path) {
+            Ok(config) => config,
+            Err(err) => {
+                let first = !self.state.read().unwrap().applied_once;
+                self.state.write().unwrap().failed_modified = modified;
+                if first {
+                    let old = path.with_extension("yaml");
+                    let source = if path.exists() { &path } else { &old };
+                    if let Ok(bytes) = std::fs::read(source)
+                        && let Ok(config) = serde_yaml::from_slice(&bytes)
+                    {
+                        crate::runtime::log::warning(format!(
+                            "配置迁移未完成，暂时只读使用 {}：{err}",
+                            source.display()
+                        ));
+                        self.apply(config, writer, true);
+                        return Ok(());
+                    }
+                }
+                return Err(err);
+            }
+        };
+        self.apply(new_config, writer, false);
         Ok(())
     }
 
     /// 将配置同步到运行期（groups/managers/黑名单/分群设置），并在热重载/写入后通知插件
-    fn apply(&self, new_config: AronaConfig) {
+    fn apply(&self, new_config: AronaConfig, writer: MutexGuard<'_, ()>, read_only: bool) {
         let framework = self.host();
         let gating = framework.gating();
-        gating.set_groups(new_config.groups.clone());
+        gating.set_group_policy(
+            new_config.mode(),
+            new_config.groups.clone(),
+            new_config.blocked_groups.clone(),
+        );
         gating.set_managers(new_config.managers.clone());
         gating.set_global_blacklist(new_config.global_blacklist.clone());
         gating.set_group_settings(new_config.group_settings.clone());
@@ -151,12 +199,21 @@ impl Settings {
         let first = {
             let mut st = self.state.write().unwrap();
             st.config = new_config;
+            if !read_only {
+                st.failed_modified = None;
+            }
+            st.read_only = read_only;
+            st.last_modified = st
+                .file
+                .as_ref()
+                .and_then(|path| path.metadata().ok()?.modified().ok());
             let first = !st.applied_once;
             st.applied_once = true;
             first
         };
         // 首次加载不通知：那时插件还没装配，configure/start 会按这份名单自己跳过禁用的插件。
         // 之后每次重载/写入都通知，且写锁已释放（插件会回读本配置的读锁）。
+        drop(writer);
         if !first {
             // 先协调启用状态（禁用→stop / 启用→configure+start），再通知热重载：
             // 刚启用的插件会同时收到一次 on_config_reload，自己的定时任务才是按新配置建的。
@@ -168,25 +225,16 @@ impl Settings {
 
     /// 机器人被移出群时从 groups 配置中移除该群并写回文件热重载
     pub fn remove_group_if_present(&self, group_id: i64) {
-        let mut changed = false;
-        {
-            let mut st = self.state.write().unwrap();
-            if st.config.groups.contains(&group_id) {
-                st.config.groups.retain(|g| *g != group_id);
-                changed = true;
-            }
-        }
-        if !changed {
+        let writer = self.writer.lock().unwrap();
+        let mut config = self.config();
+        if !config.groups.contains(&group_id) {
             return;
         }
-        let path = self.file();
-        if let Some(path) = path {
-            let config = self.config();
-            if let Err(err) = super::arona::save(&path, &config) {
-                crate::runtime::log::warning(format!("从 groups 移除群 {group_id} 失败: {err}"));
-            }
+        config.group_mode = Some(config.mode());
+        config.groups.retain(|group| *group != group_id);
+        if let Err(err) = self.persist(config, writer) {
+            crate::runtime::log::warning(format!("从 groups 移除群 {group_id} 失败: {err}"));
         }
-        self.reload();
     }
 
     /// 停止热重载监听（优雅关闭时使用）
@@ -195,7 +243,7 @@ impl Settings {
         drop(self.state.write().unwrap());
     }
 
-    /// /config <key> <value>：修改配置并写回文件后重载；show_value=false 时不回显（群聊防泄漏）
+    /// `/config <key> <value>` 写回文件并重载，`show_value=false` 时不回显。
     pub fn update(&self, key: &str, raw_value: &str, show_value: bool) -> String {
         let idx = match find_field_index(key) {
             Some(i) => i,
@@ -210,17 +258,14 @@ impl Settings {
             Ok(v) => v,
             Err(err) => return err,
         };
+        let writer = self.writer.lock().unwrap();
         let mut config = self.config();
         if let Err(err) = field_set(field, &mut config, parsed) {
             return err;
         }
-        let Some(path) = self.file() else {
-            return "配置文件尚未初始化".to_string();
-        };
-        if let Err(err) = super::arona::save(&path, &config) {
-            return format!("写入配置文件失败: {err}");
+        if let Err(err) = self.persist(config, writer) {
+            return err;
         }
-        self.apply(config.clone());
         let value_text = {
             let st = self.state.read().unwrap();
             field_value(field, &st.config).display_kt()
@@ -232,34 +277,42 @@ impl Settings {
         }
     }
 
-    /// /config <key> add [value]：向列表配置项追加一个值
+    /// `/config <key> add [value]` 向列表配置项追加一个值。
     pub fn add_to_list(&self, key: &str, value: i64, show_value: bool) -> String {
+        self.change_list(key, value, true, show_value)
+    }
+
+    fn change_list(&self, key: &str, value: i64, add: bool, show_value: bool) -> String {
         let field_index = match find_field_index(key) {
             Some(i) => i,
             None => return format!("未找到配置项: {key}"),
         };
         let field = &FIELDS[field_index];
+        let writer = self.writer.lock().unwrap();
         let mut config = self.config();
         let list = match field.key {
-            "groups" => &mut config.groups,
+            "groups" => {
+                config.group_mode = Some(GroupMode::Whitelist);
+                &mut config.groups
+            }
             "managers" => &mut config.managers,
             _ => return format!("该配置项不是列表: {key}"),
         };
-        if list.contains(&value) {
-            return format!("{key} 已包含 {value}");
+        if add {
+            if list.contains(&value) {
+                return format!("{key} 已包含 {value}");
+            }
+            list.push(value);
+        } else {
+            if !list.contains(&value) {
+                return format!("{key} 不包含 {value}");
+            }
+            list.retain(|item| *item != value);
         }
-        list.push(value);
-        let Some(path) = self.file() else {
-            return "配置文件尚未初始化".to_string();
-        };
-        if let Err(err) = super::arona::save(&path, &config) {
-            return format!("写入配置文件失败: {err}");
+        let list_text = format!("{list:?}");
+        if let Err(err) = self.persist(config, writer) {
+            return err;
         }
-        let list_text = match field.key {
-            "groups" => format!("{:?}", config.groups),
-            _ => format!("{:?}", config.managers),
-        };
-        self.apply(config);
         if show_value {
             format!("配置已更新: {key} = {list_text}")
         } else {
@@ -267,65 +320,68 @@ impl Settings {
         }
     }
 
-    /// /config <key> del [value]：从列表配置项移除一个值
+    /// `/config <key> del [value]` 从列表配置项移除一个值。
     pub fn remove_from_list(&self, key: &str, value: i64, show_value: bool) -> String {
-        let field_index = match find_field_index(key) {
-            Some(i) => i,
-            None => return format!("未找到配置项: {key}"),
-        };
-        let field = &FIELDS[field_index];
-        let mut config = self.config();
-        let list = match field.key {
-            "groups" => &mut config.groups,
-            "managers" => &mut config.managers,
-            _ => return format!("该配置项不是列表: {key}"),
-        };
-        if !list.contains(&value) {
-            return format!("{key} 不包含 {value}");
-        }
-        list.retain(|v| *v != value);
-        let Some(path) = self.file() else {
-            return "配置文件尚未初始化".to_string();
-        };
-        if let Err(err) = super::arona::save(&path, &config) {
-            return format!("写入配置文件失败: {err}");
-        }
-        let list_text = match field.key {
-            "groups" => format!("{:?}", config.groups),
-            _ => format!("{:?}", config.managers),
-        };
-        self.apply(config);
-        if show_value {
-            format!("配置已更新: {key} = {list_text}")
-        } else {
-            format!("配置已更新: {key}")
-        }
+        self.change_list(key, value, false, show_value)
     }
 
     // ==================== GUI 用的配置读写接口 ====================
 
     /// 写回 arona.yml 并立即应用到运行期（GUI 保存用）
-    fn persist(&self, config: &AronaConfig) -> Result<(), String> {
+    fn persist(&self, config: AronaConfig, writer: MutexGuard<'_, ()>) -> Result<(), String> {
+        if self.state.read().unwrap().read_only {
+            return Err("配置迁移未完成，请修复后重新加载再保存".into());
+        }
         let path = self
             .file()
             .ok_or_else(|| "配置文件尚未初始化".to_string())?;
-        super::arona::save(&path, config).map_err(|err| format!("写入 arona.yml 失败: {err}"))?;
-        self.apply(config.clone());
+        if path.metadata().ok().and_then(|meta| meta.modified().ok())
+            != self.state.read().unwrap().last_modified
+        {
+            return Err("配置文件在外部变更，请检查文件并等待重载后重试".into());
+        }
+        super::arona::save(&path, &config).map_err(|err| format!("写入 arona.yml 失败: {err}"))?;
+        self.apply(config, writer, false);
         Ok(())
     }
 
-    /// 启用/停用某个群（启用 = 加入 groups，停用 = 移出 groups）
-    pub fn set_group_enabled(&self, group_id: i64, enabled: bool) -> Result<(), String> {
+    pub fn set_group_mode(&self, mode: GroupMode) -> Result<(), String> {
+        let writer = self.writer.lock().unwrap();
         let mut config = self.config();
-        if enabled {
-            if !config.groups.contains(&group_id) {
-                config.groups.push(group_id);
-                config.groups.sort();
+        config.group_mode = Some(mode);
+        self.persist(config, writer)
+    }
+
+    pub fn group_mode(&self) -> GroupMode {
+        self.state.read().unwrap().config.mode()
+    }
+
+    pub fn set_group_enabled(&self, group_id: i64, enabled: bool) -> Result<(), String> {
+        let writer = self.writer.lock().unwrap();
+        let mut config = self.config();
+        let mode = match (config.mode(), enabled) {
+            (GroupMode::All, false) => {
+                config.blocked_groups.clear();
+                GroupMode::Blacklist
             }
-        } else {
-            config.groups.retain(|group| *group != group_id);
+            (current, _) => current,
+        };
+        config.group_mode = Some(mode);
+        if enabled && mode == GroupMode::Blacklist && !config.groups.contains(&group_id) {
+            config.groups.push(group_id);
+            config.groups.sort_unstable();
         }
-        self.persist(&config)
+        let (list, include) = if mode == GroupMode::Blacklist {
+            (&mut config.blocked_groups, !enabled)
+        } else {
+            (&mut config.groups, enabled)
+        };
+        list.retain(|group| *group != group_id);
+        if include {
+            list.push(group_id);
+            list.sort_unstable();
+        }
+        self.persist(config, writer)
     }
 
     /// 开启/关闭某个群的某项功能
@@ -345,6 +401,7 @@ impl Settings {
         features: &[&str],
         enabled: bool,
     ) -> Result<(), String> {
+        let writer = self.writer.lock().unwrap();
         let mut config = self.config();
         {
             let setting = config
@@ -360,7 +417,7 @@ impl Settings {
             setting.disabled_features.sort();
         }
         normalize_group_settings(&mut config);
-        self.persist(&config)
+        self.persist(config, writer)
     }
 
     /// 群成员黑名单：加入或移出
@@ -370,6 +427,7 @@ impl Settings {
         user_id: i64,
         blacklisted: bool,
     ) -> Result<(), String> {
+        let writer = self.writer.lock().unwrap();
         let mut config = self.config();
         {
             let setting = config
@@ -383,12 +441,13 @@ impl Settings {
             }
         }
         normalize_group_settings(&mut config);
-        self.persist(&config)
+        self.persist(config, writer)
     }
 
     /// 全局启用/停用某个插件（GUI「插件管理」页的总开关）。
     /// 写盘后 apply 会调 [`crate::plugin::sync_enabled_state`]：停用即 stop()，启用即补 configure()+start()。
     pub fn set_plugin_enabled(&self, plugin: &str, enabled: bool) -> Result<(), String> {
+        let writer = self.writer.lock().unwrap();
         let mut config = self.config();
         config
             .disabled_plugins
@@ -396,7 +455,7 @@ impl Settings {
         if !enabled {
             config.disabled_plugins.push(plugin.to_string());
         }
-        self.persist(&config)
+        self.persist(config, writer)
     }
 
     /// 全局启用/停用某个功能 key（GUI「插件管理」页按插件列出的那些开关）。
@@ -405,13 +464,14 @@ impl Settings {
     /// 群名单只能往上再减，不能把已全局关掉的 key 在某个群里翻案
     /// （判据见 [`crate::runtime::config::Gating::feature_enabled`]）。
     pub fn set_feature_enabled_globally(&self, key: &str, enabled: bool) -> Result<(), String> {
+        let writer = self.writer.lock().unwrap();
         let mut config = self.config();
         config.disabled_features.retain(|item| item != key);
         if !enabled {
             config.disabled_features.push(key.to_string());
             config.disabled_features.sort();
         }
-        self.persist(&config)
+        self.persist(config, writer)
     }
 
     /// 在某个群里启用/停用某个插件（GUI「群管理」页）。只影响路由，不动插件的后台任务。
@@ -421,6 +481,7 @@ impl Settings {
         plugin: &str,
         enabled: bool,
     ) -> Result<(), String> {
+        let writer = self.writer.lock().unwrap();
         let mut config = self.config();
         {
             let setting = config
@@ -436,35 +497,27 @@ impl Settings {
             }
         }
         normalize_group_settings(&mut config);
-        self.persist(&config)
+        self.persist(config, writer)
     }
 
     /// 全局黑名单：加入或移出
     pub fn set_global_blacklist(&self, user_id: i64, blacklisted: bool) -> Result<(), String> {
+        let writer = self.writer.lock().unwrap();
         let mut config = self.config();
         config.global_blacklist.retain(|id| *id != user_id);
         if blacklisted {
             config.global_blacklist.push(user_id);
             config.global_blacklist.sort();
         }
-        self.persist(&config)
+        self.persist(config, writer)
     }
 
     /// 清空某个群的全部设置（功能开关与群内黑名单）
     pub fn clear_group_setting(&self, group_id: i64) -> Result<(), String> {
+        let writer = self.writer.lock().unwrap();
         let mut config = self.config();
         config.group_settings.remove(&group_id.to_string());
-        self.persist(&config)
-    }
-
-    /// 轮询用的当前状态快照：(配置文件路径, 上次读到的修改时间)
-    fn watched(&self) -> (Option<PathBuf>, Option<SystemTime>) {
-        let st = self.state.read().unwrap();
-        (st.file.clone(), st.last_modified)
-    }
-
-    fn note_modified(&self, modified: SystemTime) {
-        self.state.write().unwrap().last_modified = Some(modified);
+        self.persist(config, writer)
     }
 }
 
@@ -483,6 +536,7 @@ fn field_set(
 ) -> Result<(), String> {
     match field.key {
         "groups" => {
+            config.group_mode = Some(GroupMode::Whitelist);
             config.groups = expect_list(value, "groups")?;
         }
         "managers" => {
@@ -545,17 +599,17 @@ pub fn close() {
     host().close();
 }
 
-/// /config <key> <value>：修改配置并写回文件后重载；show_value=false 时不回显（群聊防泄漏）
+/// `/config <key> <value>` 写回文件并重载，`show_value=false` 时不回显。
 pub fn update(key: &str, raw_value: &str, show_value: bool) -> String {
     host().update(key, raw_value, show_value)
 }
 
-/// /config <key> add [value]：向列表配置项追加一个值
+/// `/config <key> add [value]` 向列表配置项追加一个值。
 pub fn add_to_list(key: &str, value: i64, show_value: bool) -> String {
     host().add_to_list(key, value, show_value)
 }
 
-/// /config <key> del [value]：从列表配置项移除一个值
+/// `/config <key> del [value]` 从列表配置项移除一个值。
 pub fn remove_from_list(key: &str, value: i64, show_value: bool) -> String {
     host().remove_from_list(key, value, show_value)
 }
@@ -618,24 +672,10 @@ fn spawn_watcher(settings: Arc<Settings>) {
         interval.tick().await; // 首个 tick 立即返回，跳过
         loop {
             interval.tick().await;
-            let (path, last) = settings.watched();
-            let Some(path) = path else { continue };
-            let modified = std::fs::metadata(&path)
-                .ok()
-                .and_then(|m| m.modified().ok());
-            let is_first = last.is_none() && modified.is_some();
-            let changed = match (last, modified) {
-                (Some(old), Some(new)) => new != old,
-                _ => false,
-            };
-            if changed || is_first {
-                if let Some(m) = modified {
-                    settings.note_modified(m);
-                }
-                settings.reload();
+            if let Err(err) = settings.reload_inner(true) {
+                crate::runtime::log::warning(format!("arona.yml 热重载失败：{err}"));
             }
-            // 插件配置文件同一条链路上顺带检查：省得起第二个轮询任务
-            super::plugin_config::poll_changed();
+            settings.host().configs().poll_changed();
         }
     });
 }
@@ -643,6 +683,68 @@ fn spawn_watcher(settings: Arc<Settings>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_groups_never_appear_in_push_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Framework::new();
+        let settings = host.settings();
+        settings.init(dir.path().join("arona.yml")).unwrap();
+        settings.set_group_enabled(42, true).unwrap();
+        assert!(host.gating().group_authorized(Some(43)));
+        settings.set_group_enabled(42, false).unwrap();
+        assert_eq!(settings.group_mode(), GroupMode::Blacklist);
+        assert!(host.gating().groups().is_empty());
+        settings.set_group_enabled(42, true).unwrap();
+        assert_eq!(host.gating().groups(), [42]);
+        settings.add_to_list("groups", 50, true);
+        assert_eq!(settings.group_mode(), GroupMode::Whitelist);
+        assert!(!host.gating().group_authorized(Some(43)));
+    }
+
+    #[test]
+    fn smoke_legacy_group_modes_and_empty_whitelist_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("arona.yml");
+        let host = Framework::new();
+        std::fs::write(&path, "groups: []\n").unwrap();
+        let settings = host.settings();
+        settings.init(path.clone()).unwrap();
+        assert!(host.gating().group_authorized(Some(42)));
+        settings.set_group_enabled(42, false).unwrap();
+        assert!(!host.gating().group_authorized(Some(42)));
+        assert!(host.gating().group_authorized(Some(43)));
+        std::fs::write(&path, "groups: [42]\n").unwrap();
+        settings.reload();
+        settings.set_group_enabled(42, false).unwrap();
+        let next = Framework::new();
+        next.settings().init(path.clone()).unwrap();
+        assert_eq!(next.settings().group_mode(), GroupMode::Whitelist);
+        assert!(!next.gating().group_authorized(Some(43)));
+        next.settings().set_group_enabled(42, true).unwrap();
+        next.settings().remove_group_if_present(42);
+        assert!(!next.gating().group_authorized(Some(43)));
+        assert!(next.gating().group_authorized(None));
+    }
+
+    #[test]
+    fn simultaneous_updates_preserve_both_changes_and_do_not_reapply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("arona.yml");
+        let host = Framework::new();
+        let settings = host.settings();
+        settings.init(path.clone()).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| settings.set_global_blacklist(21, true).unwrap());
+            scope.spawn(|| settings.set_group_blacklist(12, 22, true).unwrap());
+        });
+        let saved = super::super::arona::load_in(&host, &path).unwrap();
+        assert_eq!(saved.global_blacklist, [21]);
+        assert_eq!(saved.group_settings["12"].blacklist, [22]);
+        host.gating().set_managers(vec![99]);
+        settings.reload_inner(true).unwrap();
+        assert_eq!(host.gating().managers(), [99]);
+    }
 
     /// arona.yml 的绑定与生效都必须跟着实例走。宿主把 `Framework` 交进插件 dll 之后，
     /// 插件侧 `/config` 读的、写的才是宿主真正在用的那份文件——改造前这里是一份进程级

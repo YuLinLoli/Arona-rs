@@ -12,26 +12,47 @@ use std::time::Duration;
 pub const ACTION_TIMEOUT_MILLIS: u64 = 15_000;
 
 /// 一次 socket 写最多等多久（正向与反向 WS 共用）。
-///
-/// 出站写队列是 `unbounded_channel`：对端不再读 socket 时，`sink.send().await` 会永远挂着，
-/// 上游还在往里塞，几百 MB 的出站图片字节就这么堆在堆上且不归还。到点就判定这条连接已废，
-/// 断开走重连，积压随写任务退出一起丢掉。
 pub const WRITE_TIMEOUT_MILLIS: u64 = 20_000;
+
+pub(super) fn abort_task(task: &Mutex<Option<tokio::task::JoinHandle<()>>>) {
+    if let Some(handle) = task.lock().unwrap().as_ref() {
+        handle.abort();
+    }
+}
+
+pub(super) async fn wait_task(task: &Mutex<Option<tokio::task::JoinHandle<()>>>) {
+    let handle = task.lock().unwrap().take();
+    if let Some(handle) = handle {
+        let _ = handle.await;
+    }
+}
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 等待动作响应的句柄
 pub struct SendWait {
     rx: Option<tokio::sync::oneshot::Receiver<Value>>,
+    registration: Option<(Arc<Pending>, String)>,
+}
+
+impl Drop for SendWait {
+    fn drop(&mut self) {
+        if let Some((pending, echo)) = self.registration.take() {
+            pending.forget(&echo);
+        }
+    }
 }
 
 impl SendWait {
     pub fn empty() -> SendWait {
-        SendWait { rx: None }
+        SendWait {
+            rx: None,
+            registration: None,
+        }
     }
 
-    pub async fn wait(self, timeout: Duration) -> Option<OneBotActionResponse> {
-        let rx = match self.rx {
+    pub async fn wait(mut self, timeout: Duration) -> Option<OneBotActionResponse> {
+        let rx = match self.rx.take() {
             Some(rx) => rx,
             None => return None,
         };
@@ -46,15 +67,14 @@ impl SendWait {
 }
 
 /// 动作 echo -> 响应的等待表，带超时清理
+#[derive(Default)]
 pub struct Pending {
     map: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>>,
 }
 
 impl Pending {
     pub fn new() -> Pending {
-        Pending {
-            map: Arc::new(Mutex::new(HashMap::new())),
-        }
+        Self::default()
     }
 
     pub fn track(&self, echo: &str, sender: tokio::sync::oneshot::Sender<Value>) {
@@ -85,15 +105,14 @@ impl Pending {
 }
 
 /// 连接注册表（对应原版 OneBotApplication 持有的连接列表）
+#[derive(Default)]
 pub struct ConnectionRegistry {
     connections: RwLock<Vec<Arc<dyn OneBotConnection>>>,
 }
 
 impl ConnectionRegistry {
     pub fn new() -> ConnectionRegistry {
-        ConnectionRegistry {
-            connections: RwLock::new(Vec::new()),
-        }
+        Self::default()
     }
 
     pub fn register(&self, connection: Arc<dyn OneBotConnection>) {
@@ -101,7 +120,21 @@ impl ConnectionRegistry {
     }
 
     pub fn first(&self) -> Option<Arc<dyn OneBotConnection>> {
-        self.connections.read().unwrap().first().cloned()
+        self.connections
+            .read()
+            .unwrap()
+            .iter()
+            .find(|conn| conn.status() == ConnectionStatus::Online)
+            .cloned()
+    }
+
+    pub fn online_count(&self) -> usize {
+        self.connections
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|conn| conn.status() == ConnectionStatus::Online)
+            .count()
     }
 
     pub fn count(&self) -> usize {
@@ -129,9 +162,26 @@ impl ConnectionRegistry {
     }
 }
 
-/// OneBot 连接
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionStatus {
+    Connecting,
+    Listening,
+    Online,
+    Reconnecting,
+    Stopped,
+}
+
 pub trait OneBotConnection: Send + Sync {
     fn id(&self) -> u64;
+
+    fn status(&self) -> ConnectionStatus {
+        ConnectionStatus::Online
+    }
+
+    fn wait_stopped(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 
     /// 发送动作并等待响应（15 秒超时，失败/超时返回 None）
     fn send<'a>(&'a self, action: OneBotAction) -> BoxFuture<'a, Option<OneBotActionResponse>>;
@@ -179,13 +229,24 @@ pub fn begin_send(
 ) -> SendWait {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let echo = action.echo.clone();
-    pending.track(&echo, tx);
+    pending.map.lock().unwrap().insert(echo.clone(), tx);
     let payload = protocol::serialize_action(&action);
     match deliver(&payload) {
-        Ok(()) => SendWait { rx: Some(rx) },
-        Err(_) => {
+        Ok(()) => SendWait {
+            rx: Some(rx),
+            registration: Some((pending.clone(), echo)),
+        },
+        Err(reason) => {
+            crate::runtime::log::warning(&reason);
             pending.forget(&echo);
-            SendWait { rx: None }
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            let _ = sender.send(
+                serde_json::json!({"status":"failed", "retcode":-1, "message":reason, "echo":echo}),
+            );
+            SendWait {
+                rx: Some(receiver),
+                registration: None,
+            }
         }
     }
 }
@@ -228,5 +289,25 @@ pub fn receive_payload(core: &ConnectionCore, conn: Arc<dyn OneBotConnection>, p
         ParsedPayload::Response(response) => {
             core.pending.resolve(&response);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn refused_and_cancelled_actions_release_pending_entries() {
+        let pending = Arc::new(Pending::new());
+        let action = || protocol::action("get_status", Value::Null);
+        let wait = begin_send(&pending, |_| Ok(()), action());
+        assert_eq!(pending.map.lock().unwrap().len(), 1);
+        drop(wait);
+        assert!(pending.map.lock().unwrap().is_empty());
+        let refused = begin_send(&pending, |_| Err("发送队列已满".into()), action());
+        let response = refused.wait(Duration::from_millis(100)).await.unwrap();
+        assert_eq!(response.retcode, -1);
+        assert_eq!(response.message.as_deref(), Some("发送队列已满"));
+        assert!(pending.map.lock().unwrap().is_empty());
     }
 }

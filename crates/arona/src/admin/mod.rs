@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// 群信息（OneBot get_group_list 与本地配置合并）
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GroupInfo {
     pub group_id: i64,
     pub name: String,
@@ -31,7 +31,7 @@ pub struct GroupInfo {
 }
 
 /// 群成员信息
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MemberInfo {
     pub user_id: i64,
     pub nickname: String,
@@ -87,6 +87,7 @@ pub fn plugin_rows(plugin: &str) -> Vec<(i64, crate::views::ViewRow)> {
 
 /// 一个能在 GUI 里直接改的插件配置项：`path` 是点号分隔的键路径（首段是区名），
 /// `value` 是文件里的原样值。
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Field {
     pub path: String,
     pub value: serde_yaml::Value,
@@ -184,7 +185,7 @@ fn flatten_fields(
 }
 
 /// 写回一个插件配置项：读出它所在的那一整区 → 只改这一条路径 → 整区写回。
-/// 落盘走 [`plugin_config::set_plugin_section`]，注释由插件自己的模板重新生成，
+/// 由 [`ConfigStore`](crate::config::plugin_config::ConfigStore) 保存，注释由插件自己的模板重新生成，
 /// 写完即回调插件的 `on_config_reload` 热生效，不需要重启。
 pub fn set_plugin_field(
     plugin: &str,
@@ -196,10 +197,15 @@ pub fn set_plugin_field(
         .next()
         .filter(|first| !first.is_empty())
         .ok_or("键路径是空的，不知道写去哪一区")?;
-    let mut root = crate::config::plugin_config::plugin_section_value(plugin, section)
-        .ok_or_else(|| format!("插件 {plugin} 的 {section} 区还没加载"))?;
-    patch_path(&mut root, keys, value)?;
-    crate::config::plugin_config::set_plugin_section(plugin, section, root)?;
+    crate::framework::Framework::global()
+        .configs()
+        .edit_section(plugin, section, |current| {
+            let mut root = current
+                .cloned()
+                .ok_or_else(|| format!("插件 {plugin} 的 {section} 区还没加载"))?;
+            patch_path(&mut root, keys, value)?;
+            Ok(root)
+        })?;
     Ok(format!("已写入 {path}"))
 }
 
@@ -236,8 +242,8 @@ pub fn register_feature(feature: runtime_config::Feature, plugin: &str) {
 // ==================== 插件管理 ====================
 
 /// 插件条目（GUI「插件管理」页）
-#[derive(Clone, Debug)]
-pub struct PluginInfo {
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PluginInfo<F = runtime_config::Feature> {
     /// 插件 id：目录名与 `disabled_plugins` 里的写法
     pub id: String,
     pub name: String,
@@ -249,14 +255,14 @@ pub struct PluginInfo {
     /// 因为分群停用名单对它不起作用——摆一排勾了也没用的复选框，只会让人以为关掉就能拦住它
     pub group_scoped: bool,
     /// 该插件登记的功能开关
-    pub features: Vec<runtime_config::Feature>,
+    pub features: Vec<F>,
     /// 该插件订阅的事件范围中文名（消息/通知:成员进群/请求/元事件）
     pub hooks: Vec<String>,
-    /// 插件目录 plugins/<id>/
+    /// 插件目录 `plugins/<id>/`
     pub plugin_dir: PathBuf,
-    /// 配置文件 config/<id>/arona.yml（没有登记配置区时文件不存在）
+    /// 配置文件 `config/<id>/arona.yml`（没有登记配置区时文件不存在）
     pub config_file: PathBuf,
-    /// 数据目录 data/<id>/
+    /// 数据目录 `data/<id>/`
     pub data_dir: PathBuf,
     /// 动态插件的 dll 路径（「升级插件」的替换目标）；内置插件为 `None`
     pub library_path: Option<PathBuf>,
@@ -264,7 +270,13 @@ pub struct PluginInfo {
 
 /// 已注册插件的概览列表
 pub fn plugin_list() -> Vec<PluginInfo> {
+    plugin_list_with()
+}
+
+pub(crate) fn plugin_list_with<F: From<runtime_config::Feature>>() -> Vec<PluginInfo<F>> {
     let subscriptions = crate::onebot::hooks::subscriptions();
+    // 目录由装载流程建立，轮询列表时只计算展示路径。
+    let root = paths::root();
     crate::plugin::metas()
         .into_iter()
         .map(|meta| {
@@ -280,11 +292,14 @@ pub fn plugin_list() -> Vec<PluginInfo> {
                 description: meta.description.to_string(),
                 enabled: runtime_config::plugin_enabled(meta.id),
                 group_scoped: meta.group_scoped,
-                features: runtime_config::features_of(meta.id),
+                features: runtime_config::features_of(meta.id)
+                    .into_iter()
+                    .map(F::from)
+                    .collect(),
                 hooks,
-                plugin_dir: paths::plugin_dir(meta.id),
-                config_file: paths::plugin_config_file(meta.id),
-                data_dir: paths::plugin_data_dir(meta.id),
+                plugin_dir: root.join("plugins").join(meta.id),
+                config_file: root.join("config").join(meta.id).join("arona.yml"),
+                data_dir: root.join("data").join(meta.id),
                 library_path: crate::plugin::manager::PluginManager::global()
                     .find(meta.id)
                     .and_then(|plugin| plugin.library_path().map(|path| path.to_path_buf())),
@@ -367,31 +382,27 @@ pub struct PluginGroupRow {
 /// 这里克隆整张分群表：只在面板打开与改完开关之后调用。事件热路径不走这里，
 /// 那条用的是 [`crate::runtime::config::Gating::plugin_enabled_in_group`] 的持锁就地读。
 pub fn plugin_group_rows(plugin: &str) -> Vec<PluginGroupRow> {
-    let gating = crate::framework::Framework::global().gating();
-    rows_for(gating.groups(), gating.group_settings(), plugin)
+    crate::framework::Framework::global()
+        .settings()
+        .with_config(|config, _| rows_for(config, plugin))
 }
 
 /// 上面那层的纯计算部分：拿授权名单 + 分群表算出每个群的状态。
 /// 单独拆出来是为了能用表驱动用例钉住（群号并集、空名单=全授权、插件名大小写），
 /// 而不必去动进程默认实例那份真值。
-fn rows_for(
-    allowed: Vec<i64>,
-    settings: std::collections::BTreeMap<String, crate::config::arona::GroupSetting>,
+pub(crate) fn rows_for(
+    config: &crate::config::arona::AronaConfig,
     plugin: &str,
 ) -> Vec<PluginGroupRow> {
-    let mut ids = allowed.clone();
-    for key in settings.keys() {
-        if let Ok(id) = key.parse::<i64>() {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-    }
+    let settings = &config.group_settings;
+    let mut ids = config.groups.clone();
+    ids.extend(&config.blocked_groups);
+    ids.extend(settings.keys().filter_map(|key| key.parse::<i64>().ok()));
     ids.sort_unstable();
+    ids.dedup();
     ids.into_iter()
         .map(|group_id| PluginGroupRow {
-            // 名单为空 = 所有群都授权，与运行时那条判据同一个口径
-            authorized: allowed.is_empty() || allowed.contains(&group_id),
+            authorized: config.allows_group(group_id),
             enabled: settings
                 .get(&group_id.to_string())
                 .map(|setting| {
@@ -447,7 +458,7 @@ pub async fn group_list() -> Result<Vec<GroupInfo>, String> {
     let data = call_api("get_group_list", json!({}), 10_000).await?;
     let remote = data.as_array().cloned().unwrap_or_default();
     let config = settings::config();
-    let all_groups = config.groups.is_empty();
+    let all_groups = config.mode() == crate::config::arona::GroupMode::All;
     let mut infos: Vec<GroupInfo> = Vec::new();
     for item in remote {
         let Some(group_id) = item.get("group_id").and_then(|v| v.as_i64()) else {
@@ -468,7 +479,7 @@ pub async fn group_list() -> Result<Vec<GroupInfo>, String> {
         ));
     }
     // 配置里存在但 OneBot 未返回的群（机器人可能已退群/离线）
-    for group_id in &config.groups {
+    for group_id in config.groups.iter().chain(&config.blocked_groups) {
         if !infos.iter().any(|info| info.group_id == *group_id) {
             infos.push(build_group_info(
                 *group_id,
@@ -501,7 +512,7 @@ fn build_group_info(
             name
         },
         member_count,
-        enabled: all_groups || config.groups.contains(&group_id),
+        enabled: config.allows_group(group_id),
         all_groups,
         blacklist_count: setting.map(|s| s.blacklist.len()).unwrap_or(0),
         disabled_count: setting.map(|s| s.disabled_features.len()).unwrap_or(0),
@@ -608,6 +619,9 @@ pub fn clear_group_setting(group_id: i64) -> Result<(), String> {
 /// 本地图片改用 file:// 直传开关。
 /// 该配置存在 onebot.yml（与连接配置同一个文件），写完立即热生效，无需重启。
 pub fn set_send_image_as_file(enabled: bool) -> Result<String, String> {
+    let _guard = ONEBOT_CHANGE
+        .try_lock()
+        .map_err(|_| "正在重载连接，请稍后重试")?;
     let file = paths::onebot_file();
     let mut config = onebot::load(&file)?;
     if config.send_image_as_file != enabled {
@@ -685,28 +699,48 @@ pub fn remove_connection(config: &mut OneBotConfig, key: &str) -> bool {
     config.connections.remove(key).is_some()
 }
 
-/// 保存 onebot.yml 并热重载全部连接（必须在 tokio 运行期内调用）
-pub fn save_and_reload(config: &OneBotConfig) -> Result<String, String> {
+static ONEBOT_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub async fn save_and_reload_wait(config: &OneBotConfig) -> Result<String, String> {
+    let _guard = ONEBOT_CHANGE.lock().await;
+    let app = application::global().ok_or("OneBot 应用尚未初始化")?;
     let file = paths::onebot_file();
     onebot::save(&file, config).map_err(|err| format!("写入 onebot.yml 失败: {err}"))?;
-    let app = application::global().ok_or_else(|| "OneBot 应用尚未初始化".to_string())?;
+    app.reload_and_wait(config.clone()).await;
+    Ok(reload_summary(config, &file))
+}
+
+pub fn save_and_reload(config: &OneBotConfig) -> Result<String, String> {
+    let _guard = ONEBOT_CHANGE
+        .try_lock()
+        .map_err(|_| "正在重载连接，请稍后重试")?;
+    let app = application::global().ok_or("OneBot 应用尚未初始化")?;
+    let file = paths::onebot_file();
+    onebot::save(&file, config).map_err(|err| format!("写入 onebot.yml 失败: {err}"))?;
     app.reload(config.clone());
+    Ok(reload_summary(config, &file))
+}
+
+fn reload_summary(config: &OneBotConfig, file: &std::path::Path) -> String {
     let enabled = config
         .connections
         .values()
         .filter(|conn| conn.enable)
         .count();
-    Ok(format!(
+    format!(
         "saved {} · 已热重载，启用连接 {enabled}/{}",
         file.display(),
         config.connections.len()
-    ))
+    )
 }
 
 /// 当前运行状态摘要
 pub fn status_text() -> String {
     let app = application::global();
-    let connections = app.as_ref().map(|app| app.registry.count()).unwrap_or(0);
+    let connections = app
+        .as_ref()
+        .map(|app| app.registry.online_count())
+        .unwrap_or(0);
     let config = app.as_ref().map(|app| app.config());
     format!(
         "版本 {} · 账号 {:?}({}) · 活动连接 {}",
@@ -772,7 +806,12 @@ mod tests {
         // 300 只写过群设置（比如拉黑过谁），并不在授权名单里：它照样得出现在表上
         settings.insert("300".to_string(), GroupSetting::default());
 
-        let rows = rows_for(vec![100, 200], settings.clone(), "bilibili");
+        let mut config = crate::config::arona::AronaConfig {
+            groups: vec![100, 200],
+            group_settings: settings,
+            ..Default::default()
+        };
+        let rows = rows_for(&config, "bilibili");
         assert_eq!(
             rows.iter().map(|row| row.group_id).collect::<Vec<_>>(),
             vec![100, 200, 300],
@@ -788,7 +827,8 @@ mod tests {
         assert!(find(300).enabled);
 
         // 名单为空 = 全放行（与运行时那条判据同一个口径），此时表里只剩写过设置的群
-        let open = rows_for(Vec::new(), settings, "bilibili");
+        config.groups.clear();
+        let open = rows_for(&config, "bilibili");
         assert!(open.iter().all(|row| row.authorized), "空名单该全放行");
         assert_eq!(open.len(), 2, "空名单时表里就只有写过设置的那两个群");
     }

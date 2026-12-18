@@ -11,22 +11,18 @@
 pub mod gui;
 
 pub mod admin;
-/// mirai 风格的机器人对象模型（`Bot` / `Group` / `Member` / `Friend` / `MessageSource`）
 pub mod bot;
 pub mod config;
-/// 插件间能力共享容器（对应 mirai 的 `DiContainer`）
 pub mod container;
 /// 运行期自省：把插件、命令、钩子、定时任务、连接与最近日志取成一份 JSON 快照，
 /// 由 `--debug-api` 在回环地址上开一个只读端点（默认不开）
 pub mod debug;
-/// 框架实例：插件契约面的注册表按实例持有（对应 mirai 的 `MiraiInstance`）
 pub mod framework;
 pub mod onebot;
 pub mod plugin;
 pub mod quartz;
 pub mod runtime;
 pub mod services;
-/// 会话展示板：插件上报"这个会话里我订了什么"，框架 GUI 按通用形状列出来
 pub mod views;
 
 use crate::onebot::application::OneBotApplication;
@@ -46,6 +42,11 @@ pub(crate) fn find_arg(args: &[String], prefix: &str) -> Option<String> {
 /// 框架总入口：完成提权/软件渲染兜底/GUI 或命令行模式的选择，随后运行机器人主流程。
 /// 调用前应已通过 [`plugin::register`] 注册好全部插件。
 pub fn run(args: Vec<String>) {
+    #[cfg(feature = "gui")]
+    if args.get(1).is_some_and(|arg| arg == gui::PANEL_ARG) {
+        gui::run_panel();
+        return;
+    }
     if let [_, flag, path] = args.as_slice()
         && flag == plugin::dynamic::INSPECT_ARG
     {
@@ -56,8 +57,7 @@ pub fn run(args: Vec<String>) {
     // 只在 debug 级别记录，不装 logger 会完全看不到，GUI 起不来时等于两眼一抹黑
     runtime::log::install_logger();
 
-    // 换渲染后端重启（GUI 看门狗 / 软渲染兜底）时带的启动延迟：让上一个可能还卡着的
-    // 进程先彻底退出，避免端口/数据库句柄被占住。正常启动不会设置这个变量。
+    // 插件升级或回滚后等待旧核心释放端口和数据库句柄。面板切换后端不重启核心。
     if let Some(ms) = std::env::var("ARONA_START_DELAY_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -72,13 +72,6 @@ pub fn run(args: Vec<String>) {
             "[Arona] 正在以管理员身份重新启动，请在 UAC 弹窗中选择“是”...",
         );
         return;
-    }
-
-    // 软件 OpenGL 模式（--softgl / ARONA_SOFTGL=1）：必须在任何 eframe/glutin 调用之前
-    // 把 softgl 目录塞进 DLL 搜索路径，否则系统那份 OpenGL 1.1 会先被加载
-    #[cfg(feature = "gui")]
-    if runtime::softgl::requested(&args) {
-        runtime::softgl::activate();
     }
 
     // 任何 panic 都要留下痕迹：GUI 子系统没有控制台，双击启动时默认会表现成“没反应”
@@ -97,17 +90,6 @@ pub fn run(args: Vec<String>) {
                 Err(err) => {
                     // 窗口创建失败（服务器/虚拟机常见：缺少可用的 OpenGL）时回退到命令行模式
                     runtime::crash::report("GUI 启动失败", &err);
-                    // 所有渲染后端都失败：若本地带了软件 OpenGL(softgl)，用 --softgl 重启自己再试一次
-                    if err.contains("后端启动失败")
-                        && !runtime::softgl::requested(&args)
-                        && runtime::softgl::dir().is_some()
-                        && runtime::softgl::relaunch(&args)
-                    {
-                        runtime::console::eprint_safe(
-                            "[Arona] 已用软件 OpenGL(llvmpipe) 模式重新启动管理面板",
-                        );
-                        return;
-                    }
                     runtime::console::eprint_safe(
                         "[Arona] 已回退到命令行模式继续运行（下次可直接加 --nogui 跳过 GUI）",
                     );
@@ -180,7 +162,7 @@ fn report_config_error(
     std::process::exit(1);
 }
 
-/// 机器人主流程；shutdown 为 GUI 关闭窗口时触发的退出信号
+/// 机器人主流程。shutdown 由核心在收到退出请求或准备重启时触发。
 pub(crate) async fn run_bot(
     args: Vec<String>,
     shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -220,6 +202,7 @@ pub(crate) async fn run_bot(
     let show_message_box = !args.iter().any(|arg| arg == "--nogui");
 
     // 插件登记阶段：注册功能开关与服务（必须早于 arona.yml 加载，模板注释要完整功能清单）
+    let trial = plugin::upgrade::Trial::begin(&runtime::paths::plugins_dir())?;
     plugin::install_all()?;
 
     // 先加载业务配置（含热更新；首次会从旧 onebot.yaml 迁移 groups/managers 及已登记的插件配置区），再加载协议配置。
@@ -231,7 +214,7 @@ pub(crate) async fn run_bot(
             show_message_box,
         );
     }
-    let onebot_config = match config::onebot::load(&config_file) {
+    let onebot_config = match config::onebot::load_for_start(&config_file) {
         Ok(config) => config,
         Err(err) => {
             report_config_error(&config_file, "onebot.yml 加载失败", &err, show_message_box)
@@ -257,6 +240,13 @@ pub(crate) async fn run_bot(
 
     // 启动阶段：数据库、数据预热、定时推送等由插件负责
     plugin::start_all()?;
+    if let Some(trial) = trial
+        && !trial.finish(&plugin::manager())?
+    {
+        plugin::stop_all();
+        runtime::relaunch::restart_after_upgrade(&args)?;
+        std::process::exit(0);
+    }
 
     let registry = Arc::new(ConnectionRegistry::new());
     let business = Arc::new(BusinessHandler::new(
@@ -277,7 +267,7 @@ pub(crate) async fn run_bot(
     // 就绪后设置全局消息发送器（活动推送/预警使用首个可用连接）
     let sender = Arc::new(DeferredMessageSender {
         registry: registry.clone(),
-        self_id: onebot_config.self_id,
+        application: Arc::downgrade(&application),
     });
     runtime::services::set_message_sender(sender);
 
@@ -294,7 +284,7 @@ pub(crate) async fn run_bot(
             .to_string_lossy()
     ));
 
-    // 优雅关闭：Ctrl+C 或 GUI 窗口关闭
+    // 优雅关闭：Ctrl+C 或核心收到退出请求
     match shutdown {
         Some(receiver) => {
             tokio::select! {
@@ -307,7 +297,7 @@ pub(crate) async fn run_bot(
         }
     }
     runtime::log::info("正在关闭 Arona...");
-    application.stop();
+    application.stop_and_wait().await;
     plugin::stop_all();
     quartz::pause_all();
     runtime::console::print_rule_line("Arona 框架已停止");

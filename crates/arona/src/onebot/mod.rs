@@ -12,6 +12,7 @@ pub mod message_sender;
 pub mod model;
 pub mod protocol;
 pub mod ws_forward;
+pub(crate) mod ws_queue;
 pub mod ws_reverse;
 
 pub use api::{MessagePayload, OneBotApi, OneBotError};

@@ -18,15 +18,16 @@ struct FileLog {
 
 static FILE_LOG: OnceCell<Mutex<FileLog>> = OnceCell::new();
 
-fn ensure_file_log() -> Option<&'static Mutex<FileLog>> {
-    FILE_LOG
-        .get_or_init(|| {
-            let dir = crate::runtime::paths::logs_dir();
-            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-            let file = dir.join(format!("arona-{today}.log"));
-            Mutex::new(FileLog { file, date: today })
-        })
-        .into()
+fn ensure_file_log() -> &'static Mutex<FileLog> {
+    if let Some(log) = FILE_LOG.get() {
+        return log;
+    }
+    let dir = crate::runtime::paths::logs_dir();
+    FILE_LOG.get_or_init(|| {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let file = dir.join(format!("arona-{today}.log"));
+        Mutex::new(FileLog { file, date: today })
+    })
 }
 
 /// 落盘一行的正文：剥 ANSI 后按内存缓冲那同一份单行上限截断。
@@ -39,9 +40,7 @@ fn file_body(line: &str) -> String {
 }
 
 fn append_file(line: &str) {
-    let Some(guard) = ensure_file_log() else {
-        return;
-    };
+    let guard = ensure_file_log();
     let Ok(mut file_log) = guard.lock() else {
         return;
     };
@@ -342,7 +341,7 @@ pub(crate) fn host_bridge() -> &'static HostBridge {
 // ==================== 实时日志缓冲（GUI 日志选项卡用） ====================
 
 /// 实时日志的一行
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LiveLine {
     /// 本机时间 HH:MM:SS
     pub time: String,
@@ -421,6 +420,20 @@ pub fn push_live(text: &str, stderr: bool) {
 /// 当前缓冲版本号；GUI 用它判断是否需要重新取快照
 pub fn live_version() -> u64 {
     LIVE_VERSION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn live_since(version: u64, limit: usize) -> (u64, usize, Vec<LiveLine>) {
+    let Ok(log) = live_log().lock() else {
+        return (version, 0, Vec::new());
+    };
+    let count = log.lines.len().min(limit);
+    let added = log.version.saturating_sub(version).min(count as u64) as usize;
+    let lines = log
+        .lines
+        .range(log.lines.len() - added..)
+        .cloned()
+        .collect();
+    (log.version, count, lines)
 }
 
 /// 仅测试用：实时日志缓冲是**全局**状态，会读写它的测试必须持有这把锁串行执行。

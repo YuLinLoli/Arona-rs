@@ -1,12 +1,12 @@
 use super::style::{accent, card_row, section_title};
-use super::{AronaGui, Msg, open_dir, open_logs_dir};
+use super::{AronaGui, Request, open_dir, open_logs_dir};
 use crate::runtime::paths;
 use eframe::egui;
 
 impl AronaGui {
     // ==================== 关于 ====================
 
-    pub(super) fn about(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    pub(super) fn about(&mut self, ui: &mut egui::Ui) {
         let dark = ui.visuals().dark_mode;
         if let Some(icon) = &self.icon {
             ui.add(
@@ -132,6 +132,7 @@ impl AronaGui {
                 ui.label("令牌");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.debug_token)
+                        .password(true)
                         .desired_width(330.0)
                         .hint_text("留空则自动生成"),
                 );
@@ -140,8 +141,7 @@ impl AronaGui {
                 }
             });
 
-            // 当前是否在跑：读静态里的监听地址，一次 Mutex 读，每帧一次不心疼
-            match crate::debug::listening_at() {
+            match self.state.debug_address {
                 Some(addr) => {
                     ui.colored_label(
                         egui::Color32::from_rgb(0x3D, 0xA5, 0x63),
@@ -157,11 +157,9 @@ impl AronaGui {
                 if ui.button("确认生效").clicked() {
                     match self.debug_form() {
                         Ok(settings) => {
-                            self.spawn(ctx, async move {
-                                Msg::Note(crate::debug::apply(&settings).await)
-                            });
+                            self.send(Request::Debug(settings));
                         }
-                        Err(reason) => self.note::<()>(Err(reason)),
+                        Err(reason) => self.note(Err(reason)),
                     }
                 }
                 if ui.button("打开配置目录").clicked() {
@@ -174,7 +172,7 @@ impl AronaGui {
             ));
         });
         ui.add_space(12.0);
-        ui.weak("提示：右上角「外观」可切换白天 / 黑夜模式，选择会保存到 config\\gui.txt。");
+        ui.weak("外观和关闭偏好保存在 config\\gui.txt。");
     }
 
     /// 把「关于」页那三个输入框读成一份设置。

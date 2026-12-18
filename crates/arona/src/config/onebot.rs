@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// 单个连接的配置
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ConnectionConfig {
     /// 连接类型（ws-forward / ws-reverse / http / http-reverse）；
@@ -83,7 +83,7 @@ impl Default for ConnectionConfig {
 }
 
 /// onebot.yml
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OneBotConfig {
     #[serde(default)]
     pub self_id: i64,
@@ -229,13 +229,6 @@ fn read_text(path: &Path) -> std::io::Result<String> {
     Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
-fn write_text(path: &Path, content: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, content)
-}
-
 /// onebot.yml 允许出现的顶层键，其它键一律提示（避免写错文件后静默失效）
 const KNOWN_TOP_KEYS: [&str; 4] = ["self_id", "nickname", "send_image_as_file", "connections"];
 /// 旧版本曾写在本文件、现已迁到 arona.yml 的框架字段（下面会清理并单独提示）
@@ -257,23 +250,36 @@ pub fn load(file: &Path) -> Result<OneBotConfig, String> {
     if !file.exists() {
         // 旧后缀 onebot.yaml 已存在则迁移
         let old_file = file.parent().map(|p| p.join("onebot.yaml"));
-        if let Some(old) = old_file {
-            if old.exists() {
-                if let Ok(config) = parse(&old) {
-                    save(file, &config).map_err(|e| format!("写入 onebot.yml 失败: {e}"))?;
-                    crate::runtime::log::info(format!(
-                        "[OneBot] 检测到旧版 onebot.yaml，已迁移到 {}",
-                        file.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                    return Ok(config);
-                }
-            }
+        if let Some(old) = old_file
+            && old.exists()
+        {
+            let config = parse(&old)?;
+            save(file, &config).map_err(|e| format!("写入 onebot.yml 失败: {e}"))?;
+            crate::runtime::log::info(format!(
+                "[OneBot] 检测到旧版 onebot.yaml，已迁移到 {}",
+                file.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            return Ok(config);
         }
         let config = OneBotConfig::default();
         save(file, &config).map_err(|e| format!("写入 onebot.yml 失败: {e}"))?;
         return Ok(config);
     }
     parse(file)
+}
+
+pub(crate) fn load_for_start(file: &Path) -> Result<OneBotConfig, String> {
+    load(file).or_else(|err| {
+        let old = file.with_extension("yaml");
+        let source = if file.exists() { file } else { &old };
+        let text = read_text(source).map_err(|_| err.clone())?;
+        let config = serde_yaml::from_str(&text).map_err(|_| err.clone())?;
+        crate::runtime::log::warning(format!(
+            "[OneBot] 配置迁移未完成，暂时只读使用 {}，下次启动重试：{err}",
+            source.display()
+        ));
+        Ok(config)
+    })
 }
 
 fn parse(file: &Path) -> Result<OneBotConfig, String> {
@@ -318,6 +324,10 @@ fn parse(file: &Path) -> Result<OneBotConfig, String> {
         }
     }
     if !legacy_removed.is_empty() {
+        super::backup_legacy(file, &text)?;
+        crate::framework::Framework::global()
+            .configs()
+            .migrate_sections(&text)?;
         save(file, &config).map_err(|e| format!("重写 onebot.yml 失败: {e}"))?;
         crate::runtime::log::info(format!(
             "[OneBot] 检测到 onebot.yml 里的业务配置残留（{}），已移除；这些项归 arona.yml",
@@ -328,17 +338,21 @@ fn parse(file: &Path) -> Result<OneBotConfig, String> {
 }
 
 pub fn save(file: &Path, config: &OneBotConfig) -> std::io::Result<()> {
-    write_text(file, &template(config))
+    super::save_yaml::<OneBotConfig>(file, &template(config))
 }
 
 pub fn default_file() -> std::path::PathBuf {
     crate::runtime::paths::default_onebot_file()
 }
 
+fn quoted(text: &str) -> String {
+    serde_json::to_string(text).expect("字符串可编码为 YAML 双引号标量")
+}
+
 fn connection_block(key: &str, conn: &ConnectionConfig, comment: &str) -> String {
     let mut out = String::new();
     out.push_str(&format!("  # {comment}\n"));
-    out.push_str(&format!("  {key}:\n"));
+    out.push_str(&format!("  {}:\n", quoted(key)));
     // 一定要写出「解析后的类型」：老配置的连接没有 type 字段（靠键名判断类型），
     // 直接写 conn.connection_type 会写出空的 `type:`（YAML null），下次启动就解析失败。
     // 认不出类型时写空串（合法 YAML 字符串），避免再生成坏配置。
@@ -346,13 +360,13 @@ fn connection_block(key: &str, conn: &ConnectionConfig, comment: &str) -> String
         .resolve_type(key)
         .map(|conn_type| conn_type.key().to_string())
         .unwrap_or_else(|_| conn.connection_type.trim().to_string());
-    out.push_str(&format!("    type: \"{type_name}\"\n"));
+    out.push_str(&format!("    type: {}\n", quoted(&type_name)));
     out.push_str(&format!("    enable: {}\n", conn.enable));
-    out.push_str(&format!("    host: \"{}\"\n", conn.host));
+    out.push_str(&format!("    host: {}\n", quoted(&conn.host)));
     out.push_str(&format!("    port: {}\n", conn.port));
-    out.push_str(&format!("    url: \"{}\"\n", conn.url));
-    out.push_str(&format!("    path: \"{}\"\n", conn.path));
-    out.push_str(&format!("    token: \"{}\"\n", conn.token));
+    out.push_str(&format!("    url: {}\n", quoted(&conn.url)));
+    out.push_str(&format!("    path: {}\n", quoted(&conn.path)));
+    out.push_str(&format!("    token: {}\n", quoted(&conn.token)));
     out.push_str(&format!(
         "    heartbeat_interval: {}\n",
         conn.heartbeat_interval
@@ -379,8 +393,8 @@ fn template(config: &OneBotConfig) -> String {
         config.self_id
     ));
     out.push_str(&format!(
-        "# 机器人昵称\nnickname: \"{}\"\n",
-        config.nickname
+        "# 机器人昵称\nnickname: {}\n",
+        quoted(&config.nickname)
     ));
     out.push_str("\n# ==================== 消息发送 ====================\n");
     out.push_str(
@@ -395,15 +409,12 @@ fn template(config: &OneBotConfig) -> String {
         "send_image_as_file: {}\n",
         config.send_image_as_file
     ));
-    out.push_str("\nconnections:\n");
-    // 配置里的全部连接 + 四种标准连接（缺失时补默认值）
-    let mut connections = config.connections.clone();
-    for conn_type in ConnectionType::all() {
-        connections
-            .entry(conn_type.key().to_string())
-            .or_insert_with(|| default_connection(conn_type));
+    if config.connections.is_empty() {
+        out.push_str("\nconnections: {}\n");
+        return out;
     }
-    for (key, conn) in &connections {
+    out.push_str("\nconnections:\n");
+    for (key, conn) in &config.connections {
         let comment = match conn.resolve_type(key) {
             Ok(ConnectionType::WebSocket) => "正向 WebSocket：主动连接 OneBot 实现（填写 url）",
             Ok(ConnectionType::WebSocketReverse) => {
@@ -422,6 +433,47 @@ fn template(config: &OneBotConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_migration_keeps_valid_legacy_connection_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("onebot.yml");
+        let text = "self_id: 123\ngroups: [456]\n";
+        std::fs::write(&path, text).unwrap();
+        let permissions = path.metadata().unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        assert!(load(&path).is_err());
+        assert_eq!(load_for_start(&path).unwrap().self_id, 123);
+        assert_eq!(read_text(&path).unwrap(), text);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        load(&path).unwrap();
+        assert!(!read_text(&path).unwrap().contains("groups:"));
+    }
+
+    #[test]
+    fn smoke_quoted_connection_values_survive_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("onebot.yml");
+        let special = "带空格 \"引号\" \\ 还有\n换行 #";
+        let mut config = OneBotConfig {
+            nickname: special.into(),
+            ..Default::default()
+        };
+        let mut endpoint = default_connection(ConnectionType::WebSocket);
+        endpoint.token = special.into();
+        endpoint.url = special.into();
+        config.connections.insert(special.into(), endpoint);
+        save(&path, &config).unwrap();
+        let restored = load(&path).unwrap();
+        assert_eq!(restored.nickname, special);
+        assert_eq!(restored.connections[special].token, special);
+        assert_eq!(restored.connections[special].url, special);
+        config.connections.clear();
+        save(&path, &config).unwrap();
+        assert!(load(&path).unwrap().connections.is_empty());
+    }
 
     /// 回归：连接键名与类型无关（模板里就写着「键名任意，例如 ws-reverse-2」）。
     /// 以前拿键名逐个 `from_name` 校验，任何自定义键名、或误写进 connections 的业务

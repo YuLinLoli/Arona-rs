@@ -1487,7 +1487,7 @@ mod tests {
 
     /// 群身份门控：普通成员被框架挡在处理器之外，群主/管理员放行
     #[tokio::test]
-    async fn permission_blocks_before_the_handler_runs() {
+    async fn smoke_permission_blocks_before_the_handler_runs() {
         let registry = registry();
         let hit = Arc::new(AtomicBool::new(false));
         registry.register(

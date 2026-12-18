@@ -1,19 +1,11 @@
 use super::style::{error_color, line, section_title, warn_color};
-use super::{AronaGui, open_logs_dir};
+use super::{AronaGui, Request, open_logs_dir};
 use eframe::egui;
 
 impl AronaGui {
     pub(super) fn logs(&mut self, ui: &mut egui::Ui) {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(500));
-        // 只在日志缓冲有新内容时重新取快照，避免每帧克隆
-        let version = crate::runtime::log::live_version();
-        if version != self.log_version {
-            self.log_version = version;
-            self.log_lines = crate::runtime::log::live_lines();
-        }
-
-        ui.horizontal(|ui| {
+        let limit = self.log_max;
+        ui.horizontal_wrapped(|ui| {
             section_title(ui, "实时日志");
             ui.add(
                 egui::Label::new(
@@ -25,13 +17,12 @@ impl AronaGui {
             );
             ui.add_space(10.0);
             if ui.button("刷新").clicked() {
-                self.log_version = crate::runtime::log::live_version();
-                self.log_lines = crate::runtime::log::live_lines();
+                self.log_limit = 0;
+                self.next_logs = std::time::Instant::now();
+                ui.ctx().request_repaint();
             }
             if ui.button("清空").clicked() {
-                crate::runtime::log::clear_live();
-                self.log_version = crate::runtime::log::live_version();
-                self.log_lines.clear();
+                self.send(Request::ClearLogs);
             }
             ui.checkbox(&mut self.log_auto_scroll, "自动滚动");
             ui.checkbox(&mut self.log_errors_only, "只看告警/错误");
@@ -56,6 +47,10 @@ impl AronaGui {
                 open_logs_dir();
             }
         });
+        if self.log_max != limit {
+            self.next_logs = std::time::Instant::now();
+            ui.ctx().request_repaint();
+        }
         ui.add_space(6.0);
         ui.add(
             egui::TextEdit::singleline(&mut self.log_filter)
@@ -238,7 +233,7 @@ fn default_text_color(dark: bool) -> egui::Color32 {
 }
 
 /// 日志行颜色：普通行跟随外观（黑夜白色 / 白天黑色），
-/// [Arona]/[OneBot] 绿色、[插件名] 淡紫、机器人发出的那条聊天亮粉、WARNING/ERROR 黄/红——
+/// `[Arona]`/`[OneBot]` 绿色、`[插件名]` 淡紫、机器人发出的那条聊天亮粉、WARNING/ERROR 黄/红——
 /// 这些特殊色只是按背景深浅调暗，保证在白色背景上同样看得清。
 fn log_line_color(text: &str, stderr: bool, dark: bool) -> egui::Color32 {
     use crate::runtime::console::Color;

@@ -8,7 +8,7 @@
 //! 于是握手比 mirai 严格得多——除了契约版本，还要逐项比对
 //! [`abi::TOOLCHAIN_FINGERPRINT`](super::abi::TOOLCHAIN_FINGERPRINT)
 //! （rustc / target / profile / CRT / arona 版本与 feature），任何一项不一致都拒载。
-//! 握手通过后立刻把宿主的 [`HostBridge`](super::abi::HostBridge) 交进 dll：
+//! 握手通过后立刻把宿主的 [`HostBridge`] 交进 dll，
 //! 插件里的进程默认实例、日志出口与 tokio 句柄当场改指宿主，
 //! 它写的每一张表才是宿主真正在跑的那一张（详见 [`abi`](super::abi) 模块头）。
 //!
@@ -110,16 +110,46 @@ pub(crate) fn report_id(path: &Path) {
 }
 
 pub(super) fn inspect_id(path: &Path) -> Result<String, String> {
+    use std::io::{Read, Seek};
     let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-    let output = std::process::Command::new(exe)
+    let mut output = tempfile::tempfile().map_err(|err| err.to_string())?;
+    let mut child = std::process::Command::new(exe)
         .arg(INSPECT_ARG)
         .arg(path)
-        .output()
+        .stdout(output.try_clone().map_err(|err| err.to_string())?)
+        .stdin(std::process::Stdio::null())
+        .spawn()
         .map_err(|err| format!("无法启动插件检查进程：{err}"))?;
-    if !output.status.success() {
-        return Err(format!("插件检查进程异常退出（{}）", output.status));
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed().as_secs() < 15 => {
+                std::thread::sleep(std::time::Duration::from_millis(40))
+            }
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(result.err().map_or_else(
+                    || "插件检查超过 15 秒，已终止".to_string(),
+                    |err| err.to_string(),
+                ));
+            }
+        }
+    };
+    if !status.success() {
+        return Err(format!("插件检查进程异常退出（{status}）"));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let size = output.metadata().map_err(|err| err.to_string())?.len();
+    output
+        .seek(std::io::SeekFrom::Start(size.saturating_sub(65536)))
+        .map_err(|err| err.to_string())?;
+    let mut bytes = Vec::new();
+    output
+        .take(65536)
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    let stdout = String::from_utf8_lossy(&bytes);
     let result = stdout
         .lines()
         .rev()

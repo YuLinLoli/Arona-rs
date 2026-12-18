@@ -62,7 +62,7 @@ impl BusinessHandler {
     }
 
     /// 只取机器人号：每条事件都要用它，不该为此克隆整份配置
-    fn self_id(&self) -> i64 {
+    pub(crate) fn self_id(&self) -> i64 {
         self.config.read().unwrap().self_id
     }
 
